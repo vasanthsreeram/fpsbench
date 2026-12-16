@@ -1,3 +1,4 @@
+use crate::decision::DecisionTelemetry;
 use crate::map::HavenMap;
 use crate::render::FrameBuffer;
 use crate::sim::{KillEvent, ScoreboardRow, Simulation, TickEventLog};
@@ -403,4 +404,93 @@ impl MatchRecorder {
         let summary_json = serde_json::to_string_pretty(summary).unwrap_or_else(|_| "{}".to_string());
         fs::write(self.out_dir.join("match_summary.json"), summary_json)
     }
+}
+
+pub struct DecisionLog {
+    writer: BufWriter<File>,
+}
+
+impl DecisionLog {
+    pub fn new(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            writer: BufWriter::new(File::create(path)?),
+        })
+    }
+
+    pub fn write(&mut self, d: &DecisionTelemetry) {
+        if let Ok(line) = serde_json::to_string(d) {
+            let _ = writeln!(self.writer, "{}", line);
+        }
+    }
+
+    pub fn flush(&mut self) {
+        let _ = self.writer.flush();
+    }
+}
+
+pub struct BroadcastRecorder {
+    pub dir: PathBuf,
+    pub mjpeg_path: PathBuf,
+    writer: BufWriter<File>,
+    pub frames: u64,
+    pub fps: u32,
+    quality: u8,
+}
+
+impl BroadcastRecorder {
+    pub fn new(out_dir: &Path, fps: u32, quality: u8) -> std::io::Result<Self> {
+        fs::create_dir_all(out_dir)?;
+        let mjpeg_path = out_dir.join("broadcast.mjpeg");
+        Ok(Self {
+            dir: out_dir.to_path_buf(),
+            writer: BufWriter::with_capacity(1 << 22, File::create(&mjpeg_path)?),
+            mjpeg_path,
+            frames: 0,
+            fps,
+            quality,
+        })
+    }
+
+    pub fn push(&mut self, fb: &FrameBuffer) {
+        let jpeg = fb.encode_jpeg(self.quality);
+        if self.writer.write_all(&jpeg).is_ok() {
+            self.frames += 1;
+        }
+    }
+
+    pub fn finish(&mut self) -> std::io::Result<PathBuf> {
+        self.writer.flush()?;
+        let script = self.dir.join("encode_on_hcserver.sh");
+        fs::write(&script, encode_script(self.fps, self.frames))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(script)
+    }
+}
+
+fn encode_script(fps: u32, frames: u64) -> String {
+    let secs = frames as f64 / fps.max(1) as f64;
+    let picks: Vec<String> = [0.2, 0.5, 0.8]
+        .iter()
+        .map(|f| format!("{:.2}", secs * f))
+        .collect();
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+RUN="$(basename "$HERE")"
+HOST="${{VAL_ARENA_ENCODE_HOST:-hcserver}}"
+RDIR="val-arena-renders/$RUN"
+ssh "$HOST" "mkdir -p $RDIR"
+rsync -a "$HERE/broadcast.mjpeg" "$HOST:$RDIR/"
+ssh "$HOST" "export PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH; cd $RDIR && ffmpeg -y -loglevel error -f mjpeg -framerate {fps} -i broadcast.mjpeg -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r {fps} -movflags +faststart broadcast_1080p{fps}.mp4 && i=1 && for t in {picks}; do ffmpeg -y -loglevel error -ss \$t -i broadcast_1080p{fps}.mp4 -frames:v 1 keyframe_\$i.png; i=\$((i+1)); done && ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of compact broadcast_1080p{fps}.mp4"
+rsync -a "$HOST:$RDIR/broadcast_1080p{fps}.mp4" "$HOST:$RDIR/keyframe_*.png" "$HERE/"
+echo "$HERE/broadcast_1080p{fps}.mp4"
+"#,
+        fps = fps,
+        picks = picks.join(" ")
+    )
 }

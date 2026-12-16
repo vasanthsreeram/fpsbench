@@ -2,6 +2,7 @@ use crate::agent::{AgentState, SilhouetteKind};
 use crate::font::glyph_5x7;
 use crate::map::{HavenMap, MaterialKind};
 use crate::math::{forward_from_angles, forward_xz_from_yaw, right_from_yaw, Vec3};
+use crate::decision::{DecisionTelemetry, Intent};
 use crate::sim::Simulation;
 use crate::weapon::WeaponKind;
 
@@ -89,13 +90,6 @@ impl FrameBuffer {
                 }
             }
         }
-    }
-
-    fn stroke_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3]) {
-        self.fill_rect_alpha(x0, y0, w, 1, c, 1.0);
-        self.fill_rect_alpha(x0, y0 + h - 1, w, 1, c, 1.0);
-        self.fill_rect_alpha(x0, y0, 1, h, c, 1.0);
-        self.fill_rect_alpha(x0 + w - 1, y0, 1, h, c, 1.0);
     }
 
     fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 3]) {
@@ -196,6 +190,160 @@ impl FrameBuffer {
     }
 }
 
+
+const INK: [u8; 3] = [15, 18, 24];
+const SURFACE: [u8; 3] = [23, 28, 38];
+const LINE: [u8; 3] = [64, 76, 98];
+const TEXT: [u8; 3] = [241, 245, 249];
+const MUTED: [u8; 3] = [148, 163, 184];
+const MINT: [u8; 3] = [34, 197, 94];
+const AMBER: [u8; 3] = [245, 158, 11];
+const CORAL: [u8; 3] = [255, 75, 75];
+const SKY: [u8; 3] = [28, 176, 246];
+
+pub fn ui_scale(fb: &FrameBuffer) -> i32 {
+    (fb.height as i32 / 360).max(1)
+}
+
+fn border_px(u: i32) -> i32 {
+    if u >= 4 {
+        3
+    } else {
+        2
+    }
+}
+
+fn text_w(text: &str, s: i32) -> i32 {
+    (text.chars().count() as i32 * 6 - 1).max(0) * s
+}
+
+fn pill_w(text: &str, s: i32) -> i32 {
+    text_w(text, s) + 10 * s
+}
+
+fn lighten(c: [u8; 3]) -> [u8; 3] {
+    let lum = c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32;
+    if lum >= 1400 {
+        return c;
+    }
+    [
+        ((c[0] as u16 + 2 * 230) / 3) as u8,
+        ((c[1] as u16 + 2 * 236) / 3) as u8,
+        ((c[2] as u16 + 2 * 244) / 3) as u8,
+    ]
+}
+
+fn round_mask(px: i32, py: i32, w: i32, h: i32, r: i32) -> bool {
+    if px < 0 || py < 0 || px >= w || py >= h {
+        return false;
+    }
+    let qx = if px < r {
+        r - px
+    } else if px >= w - r {
+        px - (w - r) + 1
+    } else {
+        0
+    };
+    let qy = if py < r {
+        r - py
+    } else if py >= h - r {
+        py - (h - r) + 1
+    } else {
+        0
+    };
+    qx * qx + qy * qy <= r * r
+}
+
+impl FrameBuffer {
+    pub fn blit(&mut self, src: &FrameBuffer, x0: i32, y0: i32) {
+        for sy in 0..src.height {
+            let dy = y0 + sy as i32;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            let sx0 = (-x0).max(0) as usize;
+            let sx1 = src.width.min((self.width as i32 - x0).max(0) as usize);
+            if sx0 >= sx1 {
+                continue;
+            }
+            let dx0 = (x0 + sx0 as i32) as usize;
+            let s = (sy * src.width + sx0) * 3;
+            let d = (dy as usize * self.width + dx0) * 3;
+            let n = (sx1 - sx0) * 3;
+            self.rgb[d..d + n].copy_from_slice(&src.rgb[s..s + n]);
+        }
+    }
+
+    pub fn fill_round(&mut self, x0: i32, y0: i32, w: i32, h: i32, r: i32, c: [u8; 3], alpha: f32) {
+        let r = r.min(w / 2).min(h / 2).max(0);
+        for y in y0.max(0)..(y0 + h).min(self.height as i32) {
+            for x in x0.max(0)..(x0 + w).min(self.width as i32) {
+                if round_mask(x - x0, y - y0, w, h, r) {
+                    if alpha >= 0.99 {
+                        self.set_px(x, y, c);
+                    } else {
+                        self.blend_px(x, y, c, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn stroke_round(&mut self, x0: i32, y0: i32, w: i32, h: i32, r: i32, t: i32, c: [u8; 3]) {
+        let r = r.min(w / 2).min(h / 2).max(0);
+        let ir = (r - t).max(0);
+        for y in y0.max(0)..(y0 + h).min(self.height as i32) {
+            for x in x0.max(0)..(x0 + w).min(self.width as i32) {
+                let outer = round_mask(x - x0, y - y0, w, h, r);
+                let inner = round_mask(x - x0 - t, y - y0 - t, w - 2 * t, h - 2 * t, ir);
+                if outer && !inner {
+                    self.set_px(x, y, c);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rect_thick(&mut self, x0: i32, y0: i32, w: i32, h: i32, t: i32, c: [u8; 3]) {
+        self.fill_rect_alpha(x0, y0, w, t, c, 1.0);
+        self.fill_rect_alpha(x0, y0 + h - t, w, t, c, 1.0);
+        self.fill_rect_alpha(x0, y0, t, h, c, 1.0);
+        self.fill_rect_alpha(x0 + w - t, y0, t, h, c, 1.0);
+    }
+
+    fn card(&mut self, x: i32, y: i32, w: i32, h: i32, u: i32, border: [u8; 3]) {
+        let r = 3 * u + 2;
+        self.fill_round(x, y, w, h, r, INK, 0.84);
+        self.stroke_round(x, y, w, h, r, border_px(u), border);
+    }
+
+    fn pill(&mut self, x: i32, y: i32, text: &str, s: i32, accent: [u8; 3]) -> i32 {
+        let w = pill_w(text, s);
+        let h = 11 * s;
+        self.fill_round(x, y, w, h, h / 2, INK, 0.9);
+        self.fill_round(x, y, w, h, h / 2, accent, 0.24);
+        self.stroke_round(x, y, w, h, h / 2, (s + 1).min(3), accent);
+        self.draw_text(x + 5 * s, y + 2 * s, text, s, TEXT);
+        w
+    }
+
+    fn bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: f32, c: [u8; 3]) {
+        self.fill_round(x, y, w, h, h / 2, [40, 48, 62], 1.0);
+        let fw = (w as f32 * pct.clamp(0.0, 1.0)) as i32;
+        if fw > 0 {
+            self.fill_round(x, y, fw.max(h), h, h / 2, c, 1.0);
+        }
+    }
+
+    fn thick_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, c: [u8; 3]) {
+        let half = t / 2;
+        for oy in 0..t {
+            for ox in 0..t {
+                self.draw_line(x0 + ox - half, y0 + oy - half, x1 + ox - half, y1 + oy - half, c);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WorldTri {
     v: [Vec3; 3],
@@ -251,6 +399,17 @@ impl Renderer {
     }
 
     pub fn render_pov(&self, sim: &Simulation, observer_id: usize, fb: &mut FrameBuffer) {
+        self.render_pov_with(sim, observer_id, fb, None);
+    }
+
+    pub fn render_pov_with(
+        &self,
+        sim: &Simulation,
+        observer_id: usize,
+        fb: &mut FrameBuffer,
+        decision: Option<&DecisionTelemetry>,
+    ) {
+        let u = ui_scale(fb);
         let obs = &sim.agents[observer_id];
         let eye = obs.eye_pos();
         let forward = forward_from_angles(obs.yaw, obs.pitch);
@@ -294,6 +453,7 @@ impl Renderer {
                 right,
                 cam_up,
                 focal,
+                u,
             );
         }
 
@@ -305,7 +465,7 @@ impl Renderer {
                 let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
                 let p0 = Vec3::new(recon.center.x + a0.cos() * rad, 0.35, recon.center.z + a0.sin() * rad);
                 let p1 = Vec3::new(recon.center.x + a1.cos() * rad, 0.35, recon.center.z + a1.sin() * rad);
-                draw_world_segment(fb, p0, p1, [72, 224, 255], eye, forward, right, cam_up, focal);
+                draw_world_segment(fb, p0, p1, [72, 224, 255], eye, forward, right, cam_up, focal, u);
             }
         }
 
@@ -335,186 +495,183 @@ impl Renderer {
             );
         }
 
-        self.render_hud(sim, observer_id, fb);
+        self.render_hud(sim, observer_id, fb, decision);
     }
 
-    fn render_hud(&self, sim: &Simulation, observer_id: usize, fb: &mut FrameBuffer) {
+    fn render_hud(
+        &self,
+        sim: &Simulation,
+        observer_id: usize,
+        fb: &mut FrameBuffer,
+        decision: Option<&DecisionTelemetry>,
+    ) {
         let obs = &sim.agents[observer_id];
+        let u = ui_scale(fb);
         let w = fb.width as i32;
         let h = fb.height as i32;
-        let ink = [15, 18, 24];
-        let border = [56, 66, 84];
+        let m = 8 * u;
 
-        self.draw_minimap(sim, observer_id, fb, 8, 8);
+        let mm_w = self.minimap_w as i32 * u;
+        let mm_h = self.minimap_h as i32 * u;
+        self.draw_minimap(sim, observer_id, fb, m + 2 * u, m + 2 * u, u);
+
+        if let Some(d) = decision {
+            let cx = m;
+            let cy = m + mm_h + 10 * u;
+            let cw = mm_w + 4 * u;
+            fb.card(cx, cy, cw, 44 * u, u, LINE);
+            fb.pill(cx + 5 * u, cy + 4 * u, &d.model.to_ascii_uppercase(), u, SKY);
+            let pw = fb.pill(cx + 5 * u, cy + 18 * u, d.intent.label(), u, d.intent.color());
+            if let Some(t) = &d.target {
+                fb.draw_text(cx + 9 * u + pw, cy + 20 * u, &format!("> {}", t), u, TEXT);
+            }
+            fb.draw_text(cx + 6 * u, cy + 33 * u, &format!("LAT {}", d.latency_label()), u, MUTED);
+        }
 
         let sb = sim.scoreboard();
         let rank = sb.iter().position(|r| r.id == observer_id).unwrap_or(0) + 1;
         let rem = sim.remaining_time();
-        let mins = (rem as u32) / 60;
-        let secs = (rem as u32) % 60;
+        let clock = format!("{:02}:{:02}", (rem as u32) / 60, (rem as u32) % 60);
+        let tw = text_w(&clock, 2 * u);
+        let tc_w = tw + 16 * u;
+        let tc_x = (w - tc_w) / 2;
+        fb.card(tc_x, m, tc_w, 22 * u, u, LINE);
+        fb.draw_text(tc_x + 8 * u, m + 4 * u, &clock, 2 * u, TEXT);
         let zone = sim.map.zone_at(obs.pos);
+        let zone_txt = format!("#{} {}", rank, zone.name());
+        let zw = pill_w(&zone_txt, u);
+        fb.pill((w - zw) / 2, m + 26 * u, &zone_txt, u, zone.color());
 
-        let hdr_x = 124;
-        let hdr_w = (w - 160 - hdr_x - 8).clamp(160, 224);
-        fb.fill_rect_alpha(hdr_x, 8, hdr_w, 26, ink, 0.88);
-        fb.stroke_rect(hdr_x, 8, hdr_w, 26, border);
-        let top_line = format!(
-            "{:02}:{:02} #{} K:{} D:{} HS:{}",
-            mins, secs, rank, obs.stats.kills, obs.stats.deaths, obs.stats.headshots
-        );
-        fb.draw_text(hdr_x + 7, 13, &top_line, 1, [240, 244, 248]);
-        let zc = zone.color();
-        fb.fill_rect_alpha(hdr_x + 7, 23, 6, 6, zc, 1.0);
-        fb.draw_text(hdr_x + 16, 23, zone.name(), 1, zc);
-        if let Some(lead) = sb.first() {
-            let lead_txt = format!("1ST {} {}", lead.name, lead.kills);
-            let lx = hdr_x + hdr_w - (lead_txt.len() as i32) * 6 - 6;
-            if lx > hdr_x + 82 {
-                fb.draw_text(lx, 23, &lead_txt, 1, [245, 198, 72]);
+        for (idx, ev) in sim.killfeed.iter().rev().take(4).enumerate() {
+            let y = m + (idx as i32) * 19 * u;
+            let wtxt = ev.weapon.spec().short_name;
+            let hs_w = if ev.headshot { pill_w("HS", u) + 4 * u } else { 0 };
+            let row_w = text_w(&ev.killer_name, u)
+                + text_w(wtxt, u)
+                + text_w(&ev.victim_name, u)
+                + hs_w
+                + 30 * u;
+            let x = w - m - row_w;
+            let bc = if ev.headshot { AMBER } else { LINE };
+            fb.card(x, y, row_w, 15 * u, u, bc);
+            let mut tx = x + 7 * u;
+            let ty = y + 4 * u;
+            let kc = lighten(sim.agents[ev.killer_id].archetype.primary_rgb);
+            let vc = lighten(sim.agents[ev.victim_id].archetype.primary_rgb);
+            fb.draw_text(tx, ty, &ev.killer_name, u, kc);
+            tx += text_w(&ev.killer_name, u) + 6 * u;
+            fb.draw_text(tx, ty, wtxt, u, MUTED);
+            tx += text_w(wtxt, u) + 6 * u;
+            if ev.headshot {
+                fb.pill(tx, y + 2 * u, "HS", u, AMBER);
+                tx += hs_w;
             }
+            fb.draw_text(tx, ty, &ev.victim_name, u, vc);
         }
 
-        let kf_count = sim.killfeed.len().min(4);
-        let kf_w = 152;
-        let kf_x = w - kf_w - 8;
-        for (idx, ev) in sim.killfeed.iter().rev().take(kf_count).enumerate() {
-            let y = 8 + (idx as i32) * 16;
-            let row_border = if ev.headshot { [245, 184, 52] } else { border };
-            fb.fill_rect_alpha(kf_x, y, kf_w, 14, ink, 0.84);
-            fb.stroke_rect(kf_x, y, kf_w, 14, row_border);
-            let hs_tag = if ev.headshot { " HS" } else { "" };
-            let txt = format!(
-                "{} {}{} > {}",
-                ev.killer_name,
-                ev.weapon.spec().short_name,
-                hs_tag,
-                ev.victim_name
-            );
-            let col = if ev.headshot {
-                [252, 214, 92]
-            } else {
-                [226, 232, 240]
-            };
-            fb.draw_text(kf_x + 5, y + 4, &txt, 1, col);
-        }
-
+        let cx = w / 2;
+        let cy = h / 2;
         if obs.alive {
-            let cx = w / 2;
-            let cy = h / 2;
             let spread = obs
                 .weapon
                 .current_spread_deg(obs.speed_xz(), obs.crouching, !obs.grounded);
-            let gap = (3.0 + spread * 2.2).clamp(3.0, 18.0) as i32;
-            let len = 6;
+            let gap = ((3.0 + spread * 2.2).clamp(3.0, 18.0) * u as f32) as i32;
+            let len = 6 * u;
+            let t = ((u + 1) / 2).max(1);
             let xcol = [56, 248, 178];
             let dark = [12, 16, 22];
-
-            fb.fill_rect_alpha(cx - gap - len - 1, cy - 1, len + 2, 3, dark, 0.85);
-            fb.fill_rect_alpha(cx + gap - 1, cy - 1, len + 2, 3, dark, 0.85);
-            fb.fill_rect_alpha(cx - 1, cy - gap - len - 1, 3, len + 2, dark, 0.85);
-            fb.fill_rect_alpha(cx - 1, cy + gap - 1, 3, len + 2, dark, 0.85);
-
-            fb.fill_rect_alpha(cx - gap - len, cy, len, 1, xcol, 1.0);
-            fb.fill_rect_alpha(cx + gap + 1, cy, len, 1, xcol, 1.0);
-            fb.fill_rect_alpha(cx, cy - gap - len, 1, len, xcol, 1.0);
-            fb.fill_rect_alpha(cx, cy + gap + 1, 1, len, xcol, 1.0);
-            fb.set_px(cx, cy, [255, 255, 255]);
+            let arms = [
+                (cx - gap - len, cy - t / 2, len, t),
+                (cx + gap + 1, cy - t / 2, len, t),
+                (cx - t / 2, cy - gap - len, t, len),
+                (cx - t / 2, cy + gap + 1, t, len),
+            ];
+            for &(x, y, aw, ah) in &arms {
+                fb.fill_rect_alpha(x - 1, y - 1, aw + 2, ah + 2, dark, 0.85);
+            }
+            for &(x, y, aw, ah) in &arms {
+                fb.fill_rect_alpha(x, y, aw, ah, xcol, 1.0);
+            }
+            fb.fill_rect_alpha(cx - t / 2, cy - t / 2, t, t, [255, 255, 255], 1.0);
 
             if obs.hitmarker_timer > 0.0 {
-                let hc = if obs.hitmarker_headshot {
-                    [255, 76, 68]
-                } else {
-                    [255, 255, 255]
-                };
-                let d = if obs.hitmarker_headshot { 9 } else { 6 };
-                fb.draw_line(cx - d, cy - d, cx - 3, cy - 3, hc);
-                fb.draw_line(cx + d, cy - d, cx + 3, cy - 3, hc);
-                fb.draw_line(cx - d, cy + d, cx - 3, cy + 3, hc);
-                fb.draw_line(cx + d, cy + d, cx + 3, cy + 3, hc);
+                let hc = if obs.hitmarker_headshot { CORAL } else { [255, 255, 255] };
+                let d = if obs.hitmarker_headshot { 10 * u } else { 7 * u };
+                let n = 3 * u;
+                let ht = t + 1;
+                fb.thick_line(cx - d, cy - d, cx - n, cy - n, ht, hc);
+                fb.thick_line(cx + d, cy - d, cx + n, cy - n, ht, hc);
+                fb.thick_line(cx - d, cy + d, cx - n, cy + n, ht, hc);
+                fb.thick_line(cx + d, cy + d, cx + n, cy + n, ht, hc);
             }
 
             if obs.headshot_banner_timer > 0.0 {
-                let bw = 78;
-                let bx = cx - bw / 2;
-                let by = cy + 20;
-                fb.fill_rect_alpha(bx, by, bw, 15, [48, 22, 16], 0.92);
-                fb.stroke_rect(bx, by, bw, 15, [250, 194, 48]);
-                fb.draw_text(bx + 15, by + 4, "HEADSHOT", 1, [255, 214, 72]);
+                let pw = pill_w("HEADSHOT", u);
+                fb.pill(cx - pw / 2, cy + 22 * u, "HEADSHOT", u, AMBER);
             }
         } else {
-            let bw = 240;
-            let bh = 38;
-            let bx = (w - bw) / 2;
-            let by = (h - bh) / 2;
-            fb.fill_rect_alpha(bx, by, bw, bh, [28, 14, 18], 0.92);
-            fb.stroke_rect(bx, by, bw, bh, [239, 68, 68]);
             let killer = obs.last_killer_name.as_deref().unwrap_or("ENEMY");
-            let hs = if obs.last_killer_headshot { " [HS]" } else { "" };
+            let hs = if obs.last_killer_headshot { " HS" } else { "" };
             let l1 = format!("ELIMINATED BY {}{}", killer, hs);
-            let l2 = format!("RESPAWNING IN {:.1}S", obs.respawn_timer.max(0.0));
-            fb.draw_text(bx + 12, by + 8, &l1, 1, [252, 165, 165]);
-            fb.draw_text(bx + 12, by + 22, &l2, 1, [240, 244, 248]);
+            let l2 = format!("RESPAWN IN {:.1}S", obs.respawn_timer.max(0.0));
+            let bw = text_w(&l1, u).max(text_w(&l2, u)) + 24 * u;
+            let bh = 36 * u;
+            let bx = cx - bw / 2;
+            let by = cy - bh / 2;
+            fb.card(bx, by, bw, bh, u, CORAL);
+            fb.draw_text(bx + 12 * u, by + 8 * u, &l1, u, [254, 202, 202]);
+            fb.draw_text(bx + 12 * u, by + 21 * u, &l2, u, TEXT);
         }
 
-        let bl_w = 176;
-        let bl_h = 46;
-        let bl_y = h - bl_h - 8;
-        fb.fill_rect_alpha(8, bl_y, bl_w, bl_h, ink, 0.90);
-        fb.stroke_rect(8, bl_y, bl_w, bl_h, obs.archetype.primary_rgb);
-        fb.fill_rect_alpha(14, bl_y + 6, 8, 8, obs.archetype.primary_rgb, 1.0);
-        let short_model: String = obs.model_label.chars().take(18).collect();
-        let id_line = format!("{} - {}", obs.archetype.name, short_model.to_ascii_uppercase());
-        fb.draw_text(26, bl_y + 6, &id_line, 1, [244, 247, 250]);
-        let cost_line = format!(
-            "${:.4} {}T",
-            obs.stats.cost_usd, obs.stats.total_tokens
-        );
-        fb.draw_text(14, bl_y + 16, &cost_line, 1, [110, 231, 183]);
-
-        let hp_pct = (obs.hp / 100.0).clamp(0.0, 1.0);
+        let card_w = 140 * u;
+        let card_h = 50 * u;
+        let id_h = 62 * u;
+        let bl_y = h - m - id_h;
+        fb.card(m, bl_y, card_w, id_h, u, obs.archetype.primary_rgb);
+        fb.fill_round(m + 7 * u, bl_y + 6 * u, 8 * u, 8 * u, 2 * u, obs.archetype.primary_rgb, 1.0);
+        fb.draw_text(m + 19 * u, bl_y + 7 * u, obs.archetype.name, u, TEXT);
+        let kd = format!("K{} D{}", obs.stats.kills, obs.stats.deaths);
+        fb.draw_text(m + card_w - 7 * u - text_w(&kd, u), bl_y + 7 * u, &kd, u, MUTED);
         let hp_col = if obs.hp > 50.0 {
-            [34, 197, 94]
+            MINT
         } else if obs.hp > 25.0 {
-            [245, 158, 11]
+            AMBER
         } else {
-            [239, 68, 68]
+            CORAL
         };
-        fb.draw_text(14, bl_y + 26, &format!("HP {:3}", obs.hp.ceil() as i32), 1, [232, 238, 244]);
-        fb.fill_rect_alpha(54, bl_y + 27, 120, 5, [34, 40, 52], 1.0);
-        fb.fill_rect_alpha(54, bl_y + 27, (120.0 * hp_pct) as i32, 5, hp_col, 1.0);
-
-        let sh_pct = (obs.armor / 50.0).clamp(0.0, 1.0);
-        fb.draw_text(14, bl_y + 36, &format!("AR {:3}", obs.armor.ceil() as i32), 1, [160, 212, 248]);
-        fb.fill_rect_alpha(54, bl_y + 37, 120, 5, [34, 40, 52], 1.0);
-        fb.fill_rect_alpha(54, bl_y + 37, (120.0 * sh_pct) as i32, 5, [56, 189, 248], 1.0);
+        let bar_x = m + 48 * u;
+        let bar_w = card_w - 55 * u;
+        fb.draw_text(m + 7 * u, bl_y + 20 * u, &format!("HP {:3}", obs.hp.ceil() as i32), u, TEXT);
+        fb.bar(bar_x, bl_y + 20 * u, bar_w, 6 * u, obs.hp / 100.0, hp_col);
+        fb.draw_text(m + 7 * u, bl_y + 34 * u, &format!("AR {:3}", obs.armor.ceil() as i32), u, [186, 230, 253]);
+        fb.bar(bar_x, bl_y + 34 * u, bar_w, 6 * u, obs.armor / 50.0, SKY);
+        let cost = format!("${:.4}", obs.stats.cost_usd);
+        let tokens = format!("{}T", obs.stats.total_tokens);
+        fb.draw_text(m + 7 * u, bl_y + 48 * u, &cost, u, MINT);
+        fb.draw_text(m + card_w - 7 * u - text_w(&tokens, u), bl_y + 48 * u, &tokens, u, MUTED);
 
         if sim.abilities_enabled {
-            let ab_total_w = 158;
-            let ab_x = (w - ab_total_w) / 2;
-            let ab_y = h - 34;
+            let ab_w = 80 * u;
+            let ab_h = 28 * u;
+            let ab_gap = 6 * u;
+            let ab_x = (w - (2 * ab_w + ab_gap)) / 2;
+            let ab_y = h - m - ab_h;
             for slot in 0..2 {
-                let bx = ab_x + (slot as i32) * 82;
+                let bx = ab_x + (slot as i32) * (ab_w + ab_gap);
                 let kind = obs.archetype.abilities[slot];
                 let cd = obs.ability_cooldowns[slot];
                 let ready = cd <= 0.01;
-                let bcol = if ready { kind.color() } else { border };
-                fb.fill_rect_alpha(bx, ab_y, 76, 26, ink, 0.88);
-                fb.stroke_rect(bx, ab_y, 76, 26, bcol);
+                fb.card(bx, ab_y, ab_w, ab_h, u, if ready { kind.color() } else { LINE });
                 let label = format!("[{}] {}", slot + 1, kind.name());
-                fb.draw_text(bx + 5, ab_y + 5, &label, 1, if ready { [248, 250, 252] } else { [148, 158, 174] });
+                fb.draw_text(bx + 6 * u, ab_y + 6 * u, &label, u, if ready { TEXT } else { MUTED });
                 let status = if ready {
                     "READY".to_string()
                 } else {
                     format!("{:.0}S", cd.ceil())
                 };
-                fb.draw_text(bx + 5, ab_y + 15, &status, 1, if ready { kind.color() } else { [180, 120, 120] });
+                fb.draw_text(bx + 6 * u, ab_y + 16 * u, &status, u, if ready { kind.color() } else { MUTED });
             }
         } else {
-            let dm_w = 148;
-            let dm_x = (w - dm_w) / 2;
-            let dm_y = h - 30;
-            fb.fill_rect_alpha(dm_x, dm_y, dm_w, 22, ink, 0.88);
-            fb.stroke_rect(dm_x, dm_y, dm_w, 22, border);
             let mv_tag = if !obs.grounded {
                 "AIR"
             } else if obs.crouching {
@@ -524,60 +681,55 @@ impl Renderer {
             } else {
                 "RUN"
             };
-            let dm_txt = format!("DM GUNPLAY | {}", mv_tag);
-            fb.draw_text(dm_x + 8, dm_y + 7, &dm_txt, 1, [245, 200, 72]);
+            let dm_txt = format!("DM GUNPLAY {}", mv_tag);
+            let dm_w = pill_w(&dm_txt, u);
+            fb.pill((w - dm_w) / 2, h - m - 14 * u, &dm_txt, u, AMBER);
         }
 
-        let br_w = 136;
-        let br_h = 40;
-        let br_x = w - br_w - 8;
-        let br_y = h - br_h - 8;
+        let br_x = w - m - card_w;
+        let br_y = h - m - card_h;
         let spec = obs.weapon.kind.spec();
-        fb.fill_rect_alpha(br_x, br_y, br_w, br_h, ink, 0.88);
-        fb.stroke_rect(br_x, br_y, br_w, br_h, border);
-        fb.draw_text(br_x + 8, br_y + 6, spec.name, 1, spec.accent_rgb);
+        fb.card(br_x, br_y, card_w, card_h, u, LINE);
+        fb.draw_text(br_x + 7 * u, br_y + 7 * u, spec.name, u, lighten(spec.accent_rgb));
         if obs.crouching {
-            fb.draw_text(br_x + br_w - 42, br_y + 6, "CROUCH", 1, [245, 200, 72]);
+            let cw = pill_w("CROUCH", u);
+            fb.pill(br_x + card_w - 6 * u - cw, br_y + 5 * u, "CROUCH", u, AMBER);
         }
         if obs.weapon.is_reloading() {
             let pct = 1.0 - (obs.weapon.reload_timer / spec.reload_time).clamp(0.0, 1.0);
-            fb.draw_text(br_x + 8, br_y + 18, "RELOADING", 1, [245, 198, 68]);
-            fb.fill_rect_alpha(br_x + 8, br_y + 29, br_w - 16, 5, [34, 40, 52], 1.0);
-            fb.fill_rect_alpha(
-                br_x + 8,
-                br_y + 29,
-                ((br_w - 16) as f32 * pct) as i32,
-                5,
-                [245, 198, 68],
-                1.0,
-            );
+            fb.draw_text(br_x + 7 * u, br_y + 21 * u, "RELOADING", u, AMBER);
+            fb.bar(br_x + 7 * u, br_y + 35 * u, card_w - 14 * u, 6 * u, pct, AMBER);
         } else {
-            let ammo_txt = format!("{:02} / {:02}", obs.weapon.ammo, obs.weapon.reserve);
-            let acol = if obs.weapon.ammo <= (spec.mag_size / 4).max(1) {
-                [248, 113, 113]
-            } else {
-                [244, 248, 252]
-            };
-            fb.draw_text(br_x + 8, br_y + 20, &ammo_txt, 2, acol);
+            let ammo = format!("{:02}", obs.weapon.ammo);
+            let acol = if obs.weapon.ammo <= (spec.mag_size / 4).max(1) { CORAL } else { TEXT };
+            fb.draw_text(br_x + 7 * u, br_y + 22 * u, &ammo, 3 * u, acol);
+            let reserve = format!("/ {}", obs.weapon.reserve);
+            fb.draw_text(br_x + 14 * u + text_w(&ammo, 3 * u), br_y + 36 * u, &reserve, u, MUTED);
         }
     }
 
-    fn draw_minimap(&self, sim: &Simulation, observer_id: usize, fb: &mut FrameBuffer, ox: i32, oy: i32) {
-        let mw = self.minimap_w;
-        let mh = self.minimap_h;
+    fn draw_minimap(&self, sim: &Simulation, observer_id: usize, fb: &mut FrameBuffer, ox: i32, oy: i32, u: i32) {
+        let bw = self.minimap_w;
+        let mw = bw as i32 * u;
+        let mh = self.minimap_h as i32 * u;
+        let r = 3 * u + 2;
+        let bt = border_px(u);
 
         for y in 0..mh {
             for x in 0..mw {
-                let sidx = (y * mw + x) * 3;
+                if !round_mask(x, y, mw, mh, r) {
+                    continue;
+                }
+                let sidx = (((y / u) as usize) * bw + (x / u) as usize) * 3;
                 let c = [
                     self.minimap_base[sidx],
                     self.minimap_base[sidx + 1],
                     self.minimap_base[sidx + 2],
                 ];
-                fb.blend_px(ox + x as i32, oy + y as i32, c, 0.90);
+                fb.blend_px(ox + x, oy + y, c, 0.92);
             }
         }
-        fb.stroke_rect(ox - 1, oy - 1, mw as i32 + 2, mh as i32 + 2, [74, 88, 112]);
+        fb.stroke_round(ox - bt, oy - bt, mw + 2 * bt, mh + 2 * bt, r + bt, bt, LINE);
 
         let to_px = |p: Vec3| -> (i32, i32) {
             let mx = ox + ((p.x / sim.map.width) * (mw as f32 - 2.0)) as i32 + 1;
@@ -587,24 +739,15 @@ impl Renderer {
 
         for s in &sim.smokes {
             let (sx, sy) = to_px(s.center);
-            let r = ((s.radius / sim.map.width) * mw as f32).max(2.0) as i32;
-            fb.draw_disc(sx, sy, r, s.color, 0.65);
+            let rr = ((s.radius / sim.map.width) * mw as f32).max(2.0) as i32;
+            fb.draw_disc(sx, sy, rr, s.color, 0.65);
         }
 
-        for r in &sim.recons {
-            if r.owner_id == observer_id {
-                let (rx, ry) = to_px(r.center);
-                let rad = ((r.max_radius * (r.age / r.duration)) / sim.map.width * mw as f32) as i32;
-                fb.draw_circle_outline_clipped(
-                    rx,
-                    ry,
-                    rad.clamp(2, 42),
-                    [72, 220, 255],
-                    ox,
-                    oy,
-                    ox + mw as i32,
-                    oy + mh as i32,
-                );
+        for rc in &sim.recons {
+            if rc.owner_id == observer_id {
+                let (rx, ry) = to_px(rc.center);
+                let rad = ((rc.max_radius * (rc.age / rc.duration)) / sim.map.width * mw as f32) as i32;
+                fb.draw_circle_outline_clipped(rx, ry, rad.clamp(2, 42 * u), [72, 220, 255], ox, oy, ox + mw, oy + mh);
             }
         }
 
@@ -614,47 +757,169 @@ impl Renderer {
             }
             if sim.is_revealed_on_minimap(observer_id, other.id) {
                 let (ex, ey) = to_px(other.pos);
-                fb.fill_rect_alpha(ex - 2, ey - 2, 5, 5, [255, 255, 255], 1.0);
-                fb.fill_rect_alpha(ex - 1, ey - 1, 3, 3, [239, 68, 68], 1.0);
+                fb.draw_disc(ex, ey, 2 * u + 1, [255, 255, 255], 1.0);
+                fb.draw_disc(ex, ey, 2 * u, CORAL, 1.0);
             }
         }
 
         let obs = &sim.agents[observer_id];
         let (px, py) = to_px(obs.pos);
+        let lt = ((u + 1) / 2).max(1);
+        let reach = 12.0 * u as f32;
+        for ang in [obs.yaw - 0.55, obs.yaw + 0.55] {
+            let f = forward_xz_from_yaw(ang);
+            fb.thick_line(px, py, px + (f.x * reach) as i32, py + (f.z * reach) as i32, lt, [250, 224, 92]);
+        }
         let fwd = forward_xz_from_yaw(obs.yaw);
-        let left_ang = obs.yaw - 0.55;
-        let right_ang = obs.yaw + 0.55;
-        let lf = forward_xz_from_yaw(left_ang);
-        let rf = forward_xz_from_yaw(right_ang);
-        fb.draw_line(
-            px,
-            py,
-            px + (lf.x * 11.0) as i32,
-            py + (lf.z * 11.0) as i32,
-            [250, 224, 92],
-        );
-        fb.draw_line(
-            px,
-            py,
-            px + (rf.x * 11.0) as i32,
-            py + (rf.z * 11.0) as i32,
-            [250, 224, 92],
-        );
-        fb.draw_line(
-            px,
-            py,
-            px + (fwd.x * 9.0) as i32,
-            py + (fwd.z * 9.0) as i32,
-            [255, 255, 255],
-        );
-        fb.fill_rect_alpha(px - 2, py - 2, 5, 5, [255, 255, 255], 1.0);
-        fb.fill_rect_alpha(px - 1, py - 1, 3, 3, obs.archetype.primary_rgb, 1.0);
+        fb.thick_line(px, py, px + (fwd.x * reach * 0.8) as i32, py + (fwd.z * reach * 0.8) as i32, lt, [255, 255, 255]);
+        fb.draw_disc(px, py, 2 * u + 1, [255, 255, 255], 1.0);
+        fb.draw_disc(px, py, 2 * u, obs.archetype.primary_rgb, 1.0);
 
-        fb.draw_text(ox + 14, oy + 24, "A", 1, [252, 166, 114]);
-        fb.draw_text(ox + 51, oy + 24, "B", 1, [126, 198, 252]);
-        fb.draw_text(ox + 88, oy + 24, "C", 1, [120, 232, 174]);
-        fb.draw_text(ox + 50, oy + 54, "M", 1, [242, 212, 126]);
-        fb.draw_text(ox + 75, oy + 46, "G", 1, [222, 164, 114]);
+        fb.draw_text(ox + 14 * u, oy + 24 * u, "A", u, [252, 166, 114]);
+        fb.draw_text(ox + 51 * u, oy + 24 * u, "B", u, [126, 198, 252]);
+        fb.draw_text(ox + 88 * u, oy + 24 * u, "C", u, [120, 232, 174]);
+        fb.draw_text(ox + 50 * u, oy + 54 * u, "M", u, [242, 212, 126]);
+        fb.draw_text(ox + 75 * u, oy + 46 * u, "G", u, [222, 164, 114]);
+    }
+}
+
+pub struct BroadcastLayout {
+    pub width: usize,
+    pub height: usize,
+    pub featured_w: usize,
+    pub featured_h: usize,
+    pub tile_w: usize,
+    pub tile_h: usize,
+}
+
+impl BroadcastLayout {
+    pub fn hd1080() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            featured_w: 1440,
+            featured_h: 810,
+            tile_w: 480,
+            tile_h: 270,
+        }
+    }
+
+    pub fn compose(
+        &self,
+        out: &mut FrameBuffer,
+        sim: &Simulation,
+        featured_id: usize,
+        featured: &FrameBuffer,
+        tiles: &[FrameBuffer],
+        telemetry: &[Option<DecisionTelemetry>],
+    ) {
+        out.blit(featured, 0, 0);
+        let fcol = sim.agents[featured_id].archetype.primary_rgb;
+        out.stroke_rect_thick(0, 0, self.featured_w as i32, self.featured_h as i32, 3, fcol);
+
+        let mut slot = 0;
+        for (id, tile) in tiles.iter().enumerate() {
+            if id == featured_id || slot >= 4 {
+                continue;
+            }
+            let ty = (slot * self.tile_h) as i32;
+            out.blit(tile, self.featured_w as i32, ty);
+            let tc = sim.agents[id].archetype.primary_rgb;
+            out.stroke_rect_thick(self.featured_w as i32, ty, self.tile_w as i32, self.tile_h as i32, 2, tc);
+            slot += 1;
+        }
+        for k in slot..4 {
+            let ty = (k * self.tile_h) as i32;
+            out.fill_rect_alpha(self.featured_w as i32, ty, self.tile_w as i32, self.tile_h as i32, INK, 1.0);
+        }
+
+        self.draw_board(out, sim, featured_id, telemetry);
+    }
+
+    fn draw_board(
+        &self,
+        out: &mut FrameBuffer,
+        sim: &Simulation,
+        featured_id: usize,
+        telemetry: &[Option<DecisionTelemetry>],
+    ) {
+        let x0 = 0;
+        let y0 = self.featured_h as i32;
+        let bw = self.featured_w as i32;
+        let bh = (self.height - self.featured_h) as i32;
+        out.fill_rect_alpha(x0, y0, bw, bh, INK, 1.0);
+
+        let pad = 16;
+        let ty = y0 + 14;
+        out.draw_text(x0 + pad, ty, "VAL ARENA", 3, TEXT);
+        let px = x0 + pad + text_w("VAL ARENA", 3) + 16;
+        out.pill(px, ty - 1, "PURE DECISION MODELS", 2, SKY);
+        let rem = sim.remaining_time();
+        let clock = format!("{:02}:{:02}", (rem as u32) / 60, (rem as u32) % 60);
+        let cw = text_w(&clock, 3);
+        out.draw_text(x0 + bw - pad - cw, ty, &clock, 3, TEXT);
+        let live = format!("LIVE {}", sim.agents[featured_id].archetype.name);
+        let lw = pill_w(&live, 2);
+        out.pill(x0 + bw - pad - cw - 16 - lw, ty - 1, &live, 2, CORAL);
+
+        let sb = sim.scoreboard();
+        let n = sim.agents.len().max(1) as i32;
+        let gap = 12;
+        let cy = ty + 21 + 14;
+        let ch = y0 + bh - 14 - cy;
+        let cwid = (bw - 2 * pad - gap * (n - 1)) / n;
+        for (i, a) in sim.agents.iter().enumerate() {
+            let cx = x0 + pad + (i as i32) * (cwid + gap);
+            let is_feat = i == featured_id;
+            out.fill_round(cx, cy, cwid, ch, 12, SURFACE, 1.0);
+            let border = if is_feat { a.archetype.primary_rgb } else { LINE };
+            out.stroke_round(cx, cy, cwid, ch, 12, if is_feat { 3 } else { 2 }, border);
+
+            let ix = cx + 14;
+            let right = cx + cwid - 14;
+            out.fill_round(ix, cy + 13, 14, 14, 4, a.archetype.primary_rgb, 1.0);
+            out.draw_text(ix + 22, cy + 13, a.archetype.name, 2, TEXT);
+            let rank = sb.iter().position(|r| r.id == i).unwrap_or(0) + 1;
+            let rk = format!("#{}", rank);
+            out.draw_text(right - text_w(&rk, 2), cy + 13, &rk, 2, if rank == 1 { AMBER } else { MUTED });
+
+            let d = telemetry.get(i).and_then(|t| t.as_ref());
+            let model = d.map(|d| d.model.to_ascii_uppercase()).unwrap_or_else(|| "IDLE".to_string());
+            let lat = d.map(|d| d.latency_label()).unwrap_or_default();
+            let mw = out.pill(ix, cy + 38, &model, 2, SKY);
+            if mw + 12 + text_w(&lat, 2) < cwid - 28 {
+                out.draw_text(right - text_w(&lat, 2), cy + 42, &lat, 2, MUTED);
+            }
+
+            let intent = d.map(|d| d.intent).unwrap_or(Intent::Hold);
+            let iw = out.pill(ix, cy + 68, intent.label(), 2, intent.color());
+            if let Some(t) = d.and_then(|d| d.target.as_ref()) {
+                out.draw_text(ix + iw + 10, cy + 72, &format!("> {}", t), 2, TEXT);
+            }
+
+            let kd = format!("K {}  D {}", a.stats.kills, a.stats.deaths);
+            out.draw_text(ix, cy + 102, &kd, 2, TEXT);
+            let hs = format!("HS {}", a.stats.headshots);
+            out.draw_text(right - text_w(&hs, 2), cy + 102, &hs, 2, AMBER);
+
+            let spec = a.weapon.kind.spec();
+            out.draw_text(ix, cy + 126, spec.name, 2, lighten(spec.accent_rgb));
+            let ammo = format!("{}", a.weapon.ammo);
+            out.draw_text(right - text_w(&ammo, 2), cy + 126, &ammo, 2, TEXT);
+
+            let hp_col = if !a.alive {
+                MUTED
+            } else if a.hp > 50.0 {
+                MINT
+            } else if a.hp > 25.0 {
+                AMBER
+            } else {
+                CORAL
+            };
+            let hp = if a.alive { a.hp } else { 0.0 };
+            out.bar(ix, cy + 150, right - ix, 10, hp / 100.0, hp_col);
+            out.bar(ix, cy + 166, right - ix, 6, a.armor / 50.0, SKY);
+        }
     }
 }
 
@@ -1103,8 +1368,10 @@ fn render_viewmodel(fb: &mut FrameBuffer, obs: &AgentState, focal: f32) {
         let mz = base_z + body_len + 0.05;
         let sx = (fb.width as f32 * 0.5 + (base_x / mz) * focal) as i32;
         let sy = (fb.height as f32 * 0.5 - ((base_y + 0.02) / mz) * focal) as i32;
-        fb.draw_disc(sx, sy, 14, [255, 224, 96], 0.85);
-        fb.draw_disc(sx, sy, 7, [255, 255, 232], 0.95);
+        let r = (focal * 0.061).max(6.0) as i32;
+        fb.draw_disc(sx, sy, r + r / 2, [255, 170, 60], 0.35);
+        fb.draw_disc(sx, sy, r, [255, 224, 96], 0.85);
+        fb.draw_disc(sx, sy, r / 2, [255, 255, 232], 0.95);
     }
 }
 
@@ -1118,6 +1385,7 @@ fn draw_world_segment(
     right: Vec3,
     cam_up: Vec3,
     focal: f32,
+    thickness: i32,
 ) {
     let mut ca = to_cam(a, eye, forward, right, cam_up);
     let mut cb = to_cam(b, eye, forward, right, cam_up);
@@ -1138,7 +1406,13 @@ fn draw_world_segment(
     let y0 = (hh - (ca.y / ca.z) * focal) as i32;
     let x1 = (hw + (cb.x / cb.z) * focal) as i32;
     let y1 = (hh - (cb.y / cb.z) * focal) as i32;
-    let steps = (x1 - x0).abs().max((y1 - y0).abs()).clamp(1, 320);
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).clamp(1, 4096);
+    let half = thickness / 2;
+    let core = [
+        ((color[0] as u16 + 255) / 2) as u8,
+        ((color[1] as u16 + 255) / 2) as u8,
+        ((color[2] as u16 + 255) / 2) as u8,
+    ];
     for s in 0..=steps {
         let t = s as f32 / steps as f32;
         let x = x0 + ((x1 - x0) as f32 * t) as i32;
@@ -1149,7 +1423,17 @@ fn draw_world_segment(
         let z = ca.z + (cb.z - ca.z) * t;
         let idx = (y as usize) * fb.width + (x as usize);
         if z < fb.zbuf[idx] + 0.05 {
-            fb.set_px(x, y, color);
+            for oy in -half..=half {
+                for ox in -half..=half {
+                    let edge = ox.abs() == half && oy.abs() == half && half > 0;
+                    if edge {
+                        fb.blend_px(x + ox, y + oy, color, 0.6);
+                    } else {
+                        fb.set_px(x + ox, y + oy, color);
+                    }
+                }
+            }
+            fb.set_px(x, y, core);
         }
     }
 }
