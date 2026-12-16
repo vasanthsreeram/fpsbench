@@ -1,0 +1,319 @@
+use crate::render::FrameBuffer;
+use crate::sim::{KillEvent, ScoreboardRow, Simulation, TickEventLog};
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameIndexRow {
+    pub tick: u64,
+    pub time: f32,
+    pub agent_id: usize,
+    pub offset: u64,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MatchSummary {
+    pub duration_secs: f32,
+    pub simulated_secs: f32,
+    pub ticks: u64,
+    pub wall_secs: f64,
+    pub sim_ticks_per_sec: f64,
+    pub rendered_pov_frames: u64,
+    pub effective_pov_fps: f64,
+    pub effective_5pov_fps: f64,
+    pub resolution: [usize; 2],
+    pub winner: Option<String>,
+    pub total_kills: u32,
+    pub total_headshots: u32,
+    pub headshot_pct: f32,
+    pub controllers: Vec<String>,
+    pub scoreboard: Vec<ScoreboardRow>,
+    pub sample_images: Vec<String>,
+    pub pov_streams: Vec<String>,
+}
+
+pub struct SpectatorState {
+    pub latest_jpeg: Vec<Vec<u8>>,
+    pub latest_state_json: String,
+    pub finished: bool,
+}
+
+pub struct SpectatorHub {
+    pub state: Arc<Mutex<SpectatorState>>,
+}
+
+impl SpectatorHub {
+    pub fn new(num_agents: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SpectatorState {
+                latest_jpeg: vec![Vec::new(); num_agents],
+                latest_state_json: "{}".to_string(),
+                finished: false,
+            })),
+        }
+    }
+
+    pub fn publish_frame(&self, agent_id: usize, jpeg: &[u8]) {
+        if let Ok(mut guard) = self.state.lock() {
+            if agent_id < guard.latest_jpeg.len() {
+                guard.latest_jpeg[agent_id].clear();
+                guard.latest_jpeg[agent_id].extend_from_slice(jpeg);
+            }
+        }
+    }
+
+    pub fn publish_state(&self, sim: &Simulation, fps: f64) {
+        let payload = serde_json::json!({
+            "tick": sim.tick,
+            "time": sim.time,
+            "remaining": sim.remaining_time(),
+            "fps": fps,
+            "scoreboard": sim.scoreboard(),
+            "killfeed": sim.killfeed.iter().rev().take(6).collect::<Vec<_>>(),
+        });
+        if let Ok(mut guard) = self.state.lock() {
+            guard.latest_state_json = payload.to_string();
+        }
+    }
+
+    pub fn mark_finished(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.finished = true;
+        }
+    }
+
+    pub fn spawn_http_server(&self, port: u16) -> std::io::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let shared = Arc::clone(&self.state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let st = Arc::clone(&shared);
+                thread::spawn(move || {
+                    handle_http_client(stream, st);
+                });
+            }
+        });
+        Ok(())
+    }
+}
+
+fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<SpectatorState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).is_err() {
+        return;
+    }
+    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+
+    if path == "/" {
+        let html = spectator_html();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if path == "/api/state" {
+        let body = state
+            .lock()
+            .map(|g| g.latest_state_json.clone())
+            .unwrap_or_else(|_| "{}".to_string());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if let Some(rest) = path.strip_prefix("/pov/") {
+        let idx = rest
+            .trim_end_matches(".jpg")
+            .parse::<usize>()
+            .unwrap_or(99);
+        let bytes = state
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_jpeg.get(idx).cloned())
+            .unwrap_or_default();
+        if bytes.is_empty() {
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(&bytes);
+        return;
+    }
+
+    if let Some(rest) = path.strip_prefix("/stream/") {
+        let idx = rest.parse::<usize>().unwrap_or(99);
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        loop {
+            let (frame, done) = match state.lock() {
+                Ok(g) => (
+                    g.latest_jpeg.get(idx).cloned().unwrap_or_default(),
+                    g.finished,
+                ),
+                Err(_) => break,
+            };
+            if !frame.is_empty() {
+                let part_hdr = format!(
+                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    frame.len()
+                );
+                if stream.write_all(part_hdr.as_bytes()).is_err()
+                    || stream.write_all(&frame).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                {
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        return;
+    }
+
+    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+}
+
+fn spectator_html() -> &'static str {
+    "<!doctype html><html><head><meta charset=utf-8><title>val-arena 5-POV Spectator</title><style>body{margin:0;padding:16px;background:#0f1218;color:#eef2f7;font-family:Inter,system-ui,sans-serif}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.card{background:#171c26;border:2px solid #2b3446;border-radius:12px;padding:10px}img{width:100%;border-radius:8px;display:block}h1{font-size:18px;margin:0 0 12px}pre{font-size:12px;overflow:auto;margin:0}</style></head><body><h1>val-arena Live 5-POV Spectator</h1><div class=grid><div class=card><img src=/stream/0></div><div class=card><img src=/stream/1></div><div class=card><img src=/stream/2></div><div class=card><img src=/stream/3></div><div class=card><img src=/stream/4></div><div class=card><pre id=sb>loading...</pre></div></div><script>setInterval(async()=>{try{const r=await fetch('/api/state');const j=await r.json();document.getElementById('sb').textContent=JSON.stringify(j.scoreboard,null,2)}catch{}},500)</script></body></html>"
+}
+
+pub struct MatchRecorder {
+    pub out_dir: PathBuf,
+    replay_writer: BufWriter<File>,
+    index_writer: BufWriter<File>,
+    pov_writers: Vec<BufWriter<File>>,
+    pov_offsets: Vec<u64>,
+    pub pov_paths: Vec<String>,
+    pub sample_paths: Vec<String>,
+    pub jpeg_quality: u8,
+    max_samples: usize,
+}
+
+impl MatchRecorder {
+    pub fn new(out_dir: &Path, agent_names: &[String], jpeg_quality: u8) -> std::io::Result<Self> {
+        let pov_dir = out_dir.join("pov");
+        let samples_dir = out_dir.join("samples");
+        fs::create_dir_all(&pov_dir)?;
+        fs::create_dir_all(&samples_dir)?;
+
+        let replay_writer = BufWriter::new(File::create(out_dir.join("replay.jsonl"))?);
+        let index_writer = BufWriter::new(File::create(pov_dir.join("index.jsonl"))?);
+
+        let mut pov_writers = Vec::with_capacity(agent_names.len());
+        let mut pov_paths = Vec::with_capacity(agent_names.len());
+        for (i, name) in agent_names.iter().enumerate() {
+            let p = pov_dir.join(format!("agent_{}_{}.mjpeg", i, name.to_ascii_lowercase()));
+            pov_paths.push(p.display().to_string());
+            pov_writers.push(BufWriter::new(File::create(&p)?));
+        }
+
+        Ok(Self {
+            out_dir: out_dir.to_path_buf(),
+            replay_writer,
+            index_writer,
+            pov_writers,
+            pov_offsets: vec![0; agent_names.len()],
+            pov_paths,
+            sample_paths: Vec::new(),
+            jpeg_quality,
+            max_samples: 24,
+        })
+    }
+
+    pub fn write_tick_log(&mut self, log: &TickEventLog) {
+        if let Ok(line) = serde_json::to_string(log) {
+            let _ = writeln!(self.replay_writer, "{}", line);
+        }
+    }
+
+    pub fn record_pov_jpeg(&mut self, tick: u64, time: f32, agent_id: usize, jpeg: &[u8]) {
+        if agent_id >= self.pov_writers.len() {
+            return;
+        }
+        let offset = self.pov_offsets[agent_id];
+        if self.pov_writers[agent_id].write_all(jpeg).is_ok() {
+            self.pov_offsets[agent_id] += jpeg.len() as u64;
+            let row = FrameIndexRow {
+                tick,
+                time,
+                agent_id,
+                offset,
+                len: jpeg.len(),
+            };
+            if let Ok(line) = serde_json::to_string(&row) {
+                let _ = writeln!(self.index_writer, "{}", line);
+            }
+        }
+    }
+
+    pub fn save_sample_png(&mut self, tag: &str, agent_id: usize, agent_name: &str, tick: u64, fb: &FrameBuffer) {
+        if self.sample_paths.len() >= self.max_samples {
+            return;
+        }
+        let fname = format!(
+            "agent_{}_{}_{}_t{:04}.png",
+            agent_id,
+            agent_name.to_ascii_lowercase(),
+            tag,
+            tick
+        );
+        let path = self.out_dir.join("samples").join(fname);
+        let bytes = fb.encode_png();
+        if fs::write(&path, bytes).is_ok() {
+            self.sample_paths.push(path.display().to_string());
+        }
+    }
+
+    pub fn maybe_save_kill_samples(
+        &mut self,
+        kills: &[KillEvent],
+        tick: u64,
+        fbs: &[FrameBuffer],
+        names: &[String],
+    ) {
+        for k in kills {
+            let tag = if k.headshot { "headshot" } else { "kill" };
+            if k.killer_id < fbs.len() {
+                self.save_sample_png(tag, k.killer_id, &names[k.killer_id], tick, &fbs[k.killer_id]);
+            }
+        }
+    }
+
+    pub fn finish(&mut self, summary: &MatchSummary) -> std::io::Result<()> {
+        let _ = self.replay_writer.flush();
+        let _ = self.index_writer.flush();
+        for w in &mut self.pov_writers {
+            let _ = w.flush();
+        }
+        let summary_json = serde_json::to_string_pretty(summary).unwrap_or_else(|_| "{}".to_string());
+        fs::write(self.out_dir.join("match_summary.json"), summary_json)
+    }
+}

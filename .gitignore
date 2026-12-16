@@ -1,0 +1,5 @@
+/target/
+/runs/
+*.mp4
+*.mov
+.DS_Store
