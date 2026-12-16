@@ -48,6 +48,29 @@ impl ZoneId {
             ZoneId::AttackerSpawn => [156, 126, 108],
         }
     }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        let norm: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "asite" | "a" => Some(Self::ASite),
+            "along" => Some(Self::ALong),
+            "ashort" => Some(Self::AShort),
+            "alink" => Some(Self::ALink),
+            "bsite" | "b" => Some(Self::BSite),
+            "mid" | "middle" => Some(Self::Mid),
+            "clink" => Some(Self::CLink),
+            "garage" => Some(Self::Garage),
+            "csite" | "c" => Some(Self::CSite),
+            "clong" => Some(Self::CLong),
+            "defenderspawn" | "defspawn" => Some(Self::DefenderSpawn),
+            "attackerspawn" | "atkspawn" => Some(Self::AttackerSpawn),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,7 +404,7 @@ impl HavenMap {
             cur.x = try_x;
         } else if !self.collides_circle(try_x, cur.z, cur.y + 0.72, radius) && cur.y < 0.7 {
             cur.x = try_x;
-            cur.y = 0.65;
+            cur.y = cur.y.max(0.65);
         }
 
         let try_z = cur.z + delta_xz.z;
@@ -389,16 +412,21 @@ impl HavenMap {
             cur.z = try_z;
         } else if !self.collides_circle(cur.x, try_z, cur.y + 0.72, radius) && cur.y < 0.7 {
             cur.z = try_z;
-            cur.y = 0.65;
+            cur.y = cur.y.max(0.65);
         }
 
-        if cur.y > 0.0 && !self.is_on_platform(cur.x, cur.z, radius) {
-            cur.y = 0.0;
-        }
         cur
     }
 
-    fn is_on_platform(&self, x: f32, z: f32, radius: f32) -> bool {
+    pub fn ground_height_at(&self, x: f32, z: f32, cur_y: f32, radius: f32) -> f32 {
+        if cur_y >= 0.55 && self.is_on_platform(x, z, radius) {
+            0.65
+        } else {
+            0.0
+        }
+    }
+
+    pub fn is_on_platform(&self, x: f32, z: f32, radius: f32) -> bool {
         for b in &self.boxes {
             if b.material != MaterialKind::Platform {
                 continue;

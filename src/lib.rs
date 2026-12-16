@@ -6,4 +6,5 @@ pub mod math;
 pub mod recorder;
 pub mod render;
 pub mod sim;
+pub mod two_brain;
 pub mod weapon;

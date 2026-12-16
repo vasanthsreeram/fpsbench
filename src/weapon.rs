@@ -7,6 +7,7 @@ pub enum WeaponKind {
     Operator,
     Sheriff,
     Spectre,
+    Knife,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,16 +29,18 @@ pub struct WeaponSpec {
     pub crouch_spread_mult: f32,
     pub range_falloff_start: f32,
     pub range_falloff_mult: f32,
+    pub run_speed: f32,
     pub accent_rgb: [u8; 3],
 }
 
 impl WeaponKind {
-    pub const ALL: [WeaponKind; 5] = [
+    pub const ALL: [WeaponKind; 6] = [
         WeaponKind::Vandal,
         WeaponKind::Phantom,
         WeaponKind::Operator,
         WeaponKind::Sheriff,
         WeaponKind::Spectre,
+        WeaponKind::Knife,
     ];
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
@@ -48,6 +51,7 @@ impl WeaponKind {
             "operator" | "op" | "awp" | "sniper" | "3" => Some(Self::Operator),
             "sheriff" | "pistol" | "deagle" | "4" => Some(Self::Sheriff),
             "spectre" | "smg" | "5" => Some(Self::Spectre),
+            "knife" | "melee" | "6" => Some(Self::Knife),
             _ => None,
         }
     }
@@ -72,6 +76,7 @@ impl WeaponKind {
                 crouch_spread_mult: 0.65,
                 range_falloff_start: 50.0,
                 range_falloff_mult: 1.0,
+                run_speed: 5.4,
                 accent_rgb: [232, 114, 74],
             },
             WeaponKind::Phantom => WeaponSpec {
@@ -92,6 +97,7 @@ impl WeaponKind {
                 crouch_spread_mult: 0.60,
                 range_falloff_start: 18.0,
                 range_falloff_mult: 0.88,
+                run_speed: 5.4,
                 accent_rgb: [74, 178, 232],
             },
             WeaponKind::Operator => WeaponSpec {
@@ -112,6 +118,7 @@ impl WeaponKind {
                 crouch_spread_mult: 0.50,
                 range_falloff_start: 80.0,
                 range_falloff_mult: 1.0,
+                run_speed: 5.13,
                 accent_rgb: [242, 198, 65],
             },
             WeaponKind::Sheriff => WeaponSpec {
@@ -132,6 +139,7 @@ impl WeaponKind {
                 crouch_spread_mult: 0.70,
                 range_falloff_start: 28.0,
                 range_falloff_mult: 0.91,
+                run_speed: 5.73,
                 accent_rgb: [198, 206, 220],
             },
             WeaponKind::Spectre => WeaponSpec {
@@ -152,7 +160,29 @@ impl WeaponKind {
                 crouch_spread_mult: 0.72,
                 range_falloff_start: 20.0,
                 range_falloff_mult: 0.85,
+                run_speed: 5.73,
                 accent_rgb: [124, 214, 152],
+            },
+            WeaponKind::Knife => WeaponSpec {
+                kind: self,
+                name: "KNIFE",
+                short_name: "KNF",
+                body_damage: 50.0,
+                headshot_damage: 100.0,
+                fire_interval: 0.45,
+                mag_size: 1,
+                reserve_max: 1,
+                reload_time: 0.1,
+                base_spread_deg: 0.0,
+                move_spread_deg: 0.0,
+                recoil_pitch_deg: 0.0,
+                recoil_spread_deg: 0.0,
+                recoil_recovery: 10.0,
+                crouch_spread_mult: 1.0,
+                range_falloff_start: 2.4,
+                range_falloff_mult: 0.0,
+                run_speed: 6.73,
+                accent_rgb: [220, 230, 244],
             },
         }
     }
@@ -197,14 +227,21 @@ impl WeaponState {
         self.reload_timer > 0.0
     }
 
-    pub fn current_spread_deg(&self, speed: f32, crouching: bool) -> f32 {
+    pub fn current_spread_deg(&self, speed: f32, crouching: bool, airborne: bool) -> f32 {
         let spec = self.kind.spec();
-        let move_factor = (speed / 5.4).clamp(0.0, 1.3);
+        let move_factor = if speed <= 3.1 {
+            (speed / 5.4) * 0.35
+        } else {
+            (speed / 5.4).clamp(0.0, 1.35)
+        };
         let mut spread = spec.base_spread_deg
             + spec.move_spread_deg * move_factor
             + spec.recoil_spread_deg * self.recoil_heat;
         if crouching {
             spread *= spec.crouch_spread_mult;
+        }
+        if airborne {
+            spread += 5.5;
         }
         spread
     }

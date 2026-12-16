@@ -1,5 +1,7 @@
+use crate::map::HavenMap;
 use crate::render::FrameBuffer;
 use crate::sim::{KillEvent, ScoreboardRow, Simulation, TickEventLog};
+use crate::two_brain::TwoBrainView;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -37,11 +39,14 @@ pub struct MatchSummary {
     pub scoreboard: Vec<ScoreboardRow>,
     pub sample_images: Vec<String>,
     pub pov_streams: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub two_brain: Vec<TwoBrainView>,
 }
 
 pub struct SpectatorState {
     pub latest_jpeg: Vec<Vec<u8>>,
     pub latest_state_json: String,
+    pub map_json: String,
     pub finished: bool,
 }
 
@@ -55,8 +60,32 @@ impl SpectatorHub {
             state: Arc::new(Mutex::new(SpectatorState {
                 latest_jpeg: vec![Vec::new(); num_agents],
                 latest_state_json: "{}".to_string(),
+                map_json: "{}".to_string(),
                 finished: false,
             })),
+        }
+    }
+
+    pub fn set_map(&self, map: &HavenMap) {
+        let boxes: Vec<serde_json::Value> = map
+            .boxes
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "min": [b.min.x, b.min.y, b.min.z],
+                    "max": [b.max.x, b.max.y, b.max.z],
+                    "color": b.color,
+                    "solid": b.solid,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "width": map.width,
+            "depth": map.depth,
+            "boxes": boxes,
+        });
+        if let Ok(mut guard) = self.state.lock() {
+            guard.map_json = payload.to_string();
         }
     }
 
@@ -69,14 +98,16 @@ impl SpectatorHub {
         }
     }
 
-    pub fn publish_state(&self, sim: &Simulation, fps: f64) {
+    pub fn publish_state(&self, sim: &Simulation, fps: f64, two_brain: &[TwoBrainView]) {
         let payload = serde_json::json!({
             "tick": sim.tick,
             "time": sim.time,
             "remaining": sim.remaining_time(),
             "fps": fps,
+            "abilities_enabled": sim.abilities_enabled,
             "scoreboard": sim.scoreboard(),
             "killfeed": sim.killfeed.iter().rev().take(6).collect::<Vec<_>>(),
+            "two_brain": two_brain,
         });
         if let Ok(mut guard) = self.state.lock() {
             guard.latest_state_json = payload.to_string();
@@ -89,8 +120,9 @@ impl SpectatorHub {
         }
     }
 
-    pub fn spawn_http_server(&self, port: u16) -> std::io::Result<()> {
+    pub fn spawn_http_server(&self, port: u16) -> std::io::Result<u16> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let bound_port = listener.local_addr()?.port();
         let shared = Arc::clone(&self.state);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -100,7 +132,7 @@ impl SpectatorHub {
                 });
             }
         });
-        Ok(())
+        Ok(bound_port)
     }
 }
 
@@ -114,7 +146,14 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<SpectatorState>>) 
     if reader.read_line(&mut req_line).is_err() {
         return;
     }
-    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let path_only = req_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/");
+    let path = path_only;
 
     if path == "/" {
         let html = spectator_html();
@@ -138,6 +177,54 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<SpectatorState>>) 
             body
         );
         let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if path == "/api/map" {
+        let body = state
+            .lock()
+            .map(|g| g.map_json.clone())
+            .unwrap_or_else(|_| "{}".to_string());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if path == "/api/leaderboard" {
+        let body = fs::read_to_string("runs/leaderboard.json").unwrap_or_else(|_| "{}".to_string());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if let Some(rel) = path.strip_prefix("/assets/") {
+        if !rel.contains("..") && !rel.starts_with('/') {
+            let asset_path = Path::new("assets").join(rel);
+            if let Ok(bytes) = fs::read(&asset_path) {
+                let ctype = if rel.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ctype,
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+                return;
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
@@ -202,7 +289,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<SpectatorState>>) 
 }
 
 fn spectator_html() -> &'static str {
-    "<!doctype html><html><head><meta charset=utf-8><title>val-arena 5-POV Spectator</title><style>body{margin:0;padding:16px;background:#0f1218;color:#eef2f7;font-family:Inter,system-ui,sans-serif}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.card{background:#171c26;border:2px solid #2b3446;border-radius:12px;padding:10px}img{width:100%;border-radius:8px;display:block}h1{font-size:18px;margin:0 0 12px}pre{font-size:12px;overflow:auto;margin:0}</style></head><body><h1>val-arena Live 5-POV Spectator</h1><div class=grid><div class=card><img src=/stream/0></div><div class=card><img src=/stream/1></div><div class=card><img src=/stream/2></div><div class=card><img src=/stream/3></div><div class=card><img src=/stream/4></div><div class=card><pre id=sb>loading...</pre></div></div><script>setInterval(async()=>{try{const r=await fetch('/api/state');const j=await r.json();document.getElementById('sb').textContent=JSON.stringify(j.scoreboard,null,2)}catch{}},500)</script></body></html>"
+    include_str!("../web/spectator.html")
 }
 
 pub struct MatchRecorder {
