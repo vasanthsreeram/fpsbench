@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod controller;
+pub mod decision;
 pub mod font;
 pub mod map;
 pub mod math;

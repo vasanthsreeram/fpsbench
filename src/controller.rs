@@ -325,6 +325,7 @@ impl AgentController for BotController {
 
         let mut act = AgentAction::default();
         let dt = sim.dt;
+        let tick_scale = (dt * 20.0).min(1.0);
         self.strafe_timer -= dt;
         if self.strafe_timer <= 0.0 {
             self.strafe_dir = if self.rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
@@ -351,7 +352,7 @@ impl AgentController for BotController {
                         AbilityKind::Heal if me.hp < 72.0 => {
                             act.cast_ability = Some((slot + 1) as u8);
                         }
-                        AbilityKind::Recon if self.rng.next_f32() < 0.018 => {
+                        AbilityKind::Recon if self.rng.next_f32() < 0.018 * tick_scale => {
                             act.cast_ability = Some((slot + 1) as u8);
                         }
                         _ => {}
@@ -394,8 +395,8 @@ impl AgentController for BotController {
             let dpitch = (desired_pitch - me.pitch).to_degrees()
                 + self.rng.range_f32(-blind_jitter * 0.5, blind_jitter * 0.5);
 
-            act.yaw_delta = dyaw.clamp(-24.0, 24.0);
-            act.pitch_delta = dpitch.clamp(-14.0, 14.0);
+            act.yaw_delta = dyaw.clamp(-24.0 * tick_scale, 24.0 * tick_scale);
+            act.pitch_delta = dpitch.clamp(-14.0 * tick_scale, 14.0 * tick_scale);
 
             let aligned = dyaw.abs() < 6.5 && dpitch.abs() < 5.5 && me.flash_blind_timer < 0.35;
             if aligned && !me.weapon.is_reloading() {
@@ -418,7 +419,7 @@ impl AgentController for BotController {
                     if me.ability_cooldowns[slot] <= 0.01 {
                         let k = me.archetype.abilities[slot];
                         if matches!(k, AbilityKind::Flash | AbilityKind::Smoke | AbilityKind::Dash)
-                            && self.rng.next_f32() < 0.06
+                            && self.rng.next_f32() < 0.06 * tick_scale
                         {
                             act.cast_ability = Some((slot + 1) as u8);
                             break;
@@ -434,7 +435,7 @@ impl AgentController for BotController {
             self.target_wp = 0;
         }
         let cur_wp = &wps[self.target_wp];
-        if me.pos.dist_xz(cur_wp.pos) < 2.2 || self.stuck_ticks > 14 {
+        if me.pos.dist_xz(cur_wp.pos) < 2.2 || self.stuck_ticks as f32 * dt > 0.7 {
             self.stuck_ticks = 0;
             if !cur_wp.neighbors.is_empty() {
                 let mut chosen = cur_wp.neighbors[self.rng.range_usize(cur_wp.neighbors.len())];
@@ -463,16 +464,16 @@ impl AgentController for BotController {
         let to_dest = dest - me.pos;
         let desired_yaw = to_dest.x.atan2(to_dest.z);
         let dyaw = wrap_angle(desired_yaw - me.yaw).to_degrees();
-        act.yaw_delta = dyaw.clamp(-18.0, 18.0);
-        act.pitch_delta = (-me.pitch.to_degrees()).clamp(-10.0, 10.0);
+        act.yaw_delta = dyaw.clamp(-18.0 * tick_scale, 18.0 * tick_scale);
+        act.pitch_delta = (-me.pitch.to_degrees()).clamp(-10.0 * tick_scale, 10.0 * tick_scale);
         act.move_forward = 1.0;
 
         let fwd = forward_xz_from_yaw(me.yaw);
         let ahead = me.pos + fwd * 1.1;
         if sim.map.collides_circle(ahead.x, ahead.z, me.pos.y, 0.45) {
             act.move_right = self.strafe_dir;
-            act.yaw_delta = self.strafe_dir * 20.0;
-            if self.stuck_ticks > 6 && me.grounded {
+            act.yaw_delta = self.strafe_dir * 20.0 * tick_scale;
+            if self.stuck_ticks as f32 * dt > 0.3 && me.grounded {
                 act.jump = true;
             }
         }

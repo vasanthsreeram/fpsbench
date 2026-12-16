@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use val_arena::controller::{
     AgentController, AgyGeminiController, BotController, ObservationFrame, VisionHttpController,
 };
+use val_arena::decision::{DecisionTelemetry, ModelAgent};
 use val_arena::math::Vec3;
-use val_arena::recorder::{MatchRecorder, MatchSummary, SpectatorHub};
-use val_arena::render::{FrameBuffer, Renderer};
-use val_arena::sim::{AgentAction, Simulation};
+use val_arena::recorder::{BroadcastRecorder, DecisionLog, MatchRecorder, MatchSummary, SpectatorHub};
+use val_arena::render::{BroadcastLayout, FrameBuffer, Renderer};
+use val_arena::sim::{AgentAction, KillEvent, Simulation};
 use val_arena::two_brain::{
     S1HarnessConfig, S2Backend, S2Settings, TwoBrainController, TwoBrainView,
 };
@@ -41,6 +42,7 @@ struct Config {
     no_record: bool,
     bench_frames: u32,
     probe_steps: u32,
+    broadcast: bool,
 }
 
 impl Default for Config {
@@ -72,6 +74,7 @@ impl Default for Config {
             no_record: false,
             bench_frames: 200,
             probe_steps: 6,
+            broadcast: false,
         }
     }
 }
@@ -106,6 +109,7 @@ fn print_help() {
     println!("  --vision-interval <n>    Ticks between vision model calls (default: 10)");
     println!("  --stream-port <port>     Enable live HTTP 5-POV spectator server on localhost");
     println!("  --no-record              Disable disk frame recording");
+    println!("  --broadcast              Record a 1920x1080 60fps featured+grid broadcast (sim runs at 60Hz)");
     println!("  --frames <n>             Frames per agent in bench mode (default: 200)");
     println!("  --steps <n>              Closed-loop steps in probe-vision mode (default: 6)");
 }
@@ -233,6 +237,10 @@ fn parse_args() -> Result<Config, String> {
                 cfg.stream_port = Some(next_val(i)?.parse().map_err(|_| "invalid --stream-port")?);
                 i += 2;
             }
+            "--broadcast" => {
+                cfg.broadcast = true;
+                i += 1;
+            }
             "--no-record" => {
                 cfg.no_record = true;
                 i += 1;
@@ -249,6 +257,10 @@ fn parse_args() -> Result<Config, String> {
         }
     }
 
+    if cfg.broadcast {
+        cfg.tick_rate = 60;
+        cfg.record_fps = 0;
+    }
     Ok(cfg)
 }
 
@@ -363,18 +375,94 @@ fn build_controllers(cfg: &Config, num_agents: usize) -> Vec<Box<dyn AgentContro
     ctrls
 }
 
+struct Director {
+    featured: usize,
+    hold: f32,
+}
+
+impl Director {
+    fn update(&mut self, sim: &Simulation, kills: &[KillEvent]) {
+        self.hold += sim.dt;
+        if let Some(k) = kills.iter().rev().find(|k| k.killer_id != self.featured) {
+            if self.hold > 2.5 {
+                self.cut_to(k.killer_id);
+            }
+            return;
+        }
+        if !sim.agents[self.featured].alive && self.hold > 1.5 {
+            if let Some(next) = sim.scoreboard().iter().find(|r| r.alive) {
+                self.cut_to(next.id);
+            }
+        }
+    }
+
+    fn cut_to(&mut self, id: usize) {
+        self.featured = id;
+        self.hold = 0.0;
+    }
+}
+
+struct Broadcast {
+    layout: BroadcastLayout,
+    featured_fb: FrameBuffer,
+    canvas: FrameBuffer,
+    recorder: Option<BroadcastRecorder>,
+    director: Director,
+}
+
+fn observe(
+    renderer: &Renderer,
+    sim: &Simulation,
+    fbs: &mut [FrameBuffer],
+    wanted: &[bool],
+    featured: Option<(usize, &mut FrameBuffer)>,
+    telemetry: &[Option<DecisionTelemetry>],
+) -> u64 {
+    let mut count = 0;
+    std::thread::scope(|s| {
+        if let Some((id, fb)) = featured {
+            count += 1;
+            let d = telemetry[id].as_ref();
+            s.spawn(move || renderer.render_pov_with(sim, id, fb, d));
+        }
+        for (id, fb) in fbs.iter_mut().enumerate() {
+            if wanted[id] {
+                count += 1;
+                let d = telemetry[id].as_ref();
+                s.spawn(move || renderer.render_pov_with(sim, id, fb, d));
+            }
+        }
+    });
+    count
+}
+
+fn sync_model_stats(sim: &mut Simulation, agents: &[ModelAgent]) {
+    for a in agents {
+        let tel = a.controller.telemetry();
+        let agent = &mut sim.agents[a.agent_id];
+        agent.model_label = tel.model_label;
+        agent.model_id = tel.model_id;
+        agent.stats.prompt_tokens = tel.prompt_tokens;
+        agent.stats.completion_tokens = tel.completion_tokens;
+        agent.stats.total_tokens = tel.total_tokens;
+        agent.stats.cost_usd = tel.cost_usd;
+        agent.stats.avg_latency_ms = tel.avg_latency_ms;
+    }
+}
+
 fn run_match(cfg: &Config) -> Result<(), String> {
     fs::create_dir_all(&cfg.out_dir).map_err(|e| e.to_string())?;
     let mut sim = Simulation::new(cfg.num_agents, cfg.duration, cfg.tick_rate, cfg.seed);
     sim.abilities_enabled = cfg.abilities_enabled;
     let renderer = Renderer::new(&sim.map);
-    let mut controllers = build_controllers(cfg, sim.agents.len());
-    for i in 0..sim.agents.len() {
-        let tel = controllers[i].telemetry();
-        sim.agents[i].model_label = tel.model_label;
-        sim.agents[i].model_id = tel.model_id;
-    }
-    let controller_labels: Vec<String> = controllers.iter().map(|c| c.backend_label()).collect();
+    let n = sim.agents.len();
+    let mut agents: Vec<ModelAgent> = build_controllers(cfg, n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| ModelAgent::new(i, c))
+        .collect();
+    sync_model_stats(&mut sim, &agents);
+    let controller_labels: Vec<String> = agents.iter().map(|a| a.model.clone()).collect();
     let agent_names: Vec<String> = sim
         .agents
         .iter()
@@ -386,8 +474,13 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     } else {
         Some(MatchRecorder::new(&cfg.out_dir, &agent_names, 72).map_err(|e| e.to_string())?)
     };
+    let mut decision_log = if cfg.no_record {
+        None
+    } else {
+        Some(DecisionLog::new(&cfg.out_dir.join("decisions.jsonl")).map_err(|e| e.to_string())?)
+    };
 
-    let hub = SpectatorHub::new(sim.agents.len());
+    let hub = SpectatorHub::new(n);
     hub.set_map(&sim.map);
     if let Some(port) = cfg.stream_port {
         let bound_port = hub
@@ -396,10 +489,31 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         println!("Spectator stream listening on http://127.0.0.1:{}", bound_port);
     }
 
-    let mut fbs: Vec<FrameBuffer> = (0..sim.agents.len())
-        .map(|_| FrameBuffer::new(cfg.width, cfg.height))
-        .collect();
-    let mut jpegs: Vec<Vec<u8>> = vec![Vec::new(); sim.agents.len()];
+    let mut broadcast = if cfg.broadcast {
+        let layout = BroadcastLayout::hd1080();
+        let rec = if cfg.no_record {
+            None
+        } else {
+            Some(BroadcastRecorder::new(&cfg.out_dir, cfg.tick_rate, 92).map_err(|e| e.to_string())?)
+        };
+        Some(Broadcast {
+            featured_fb: FrameBuffer::new(layout.featured_w, layout.featured_h),
+            canvas: FrameBuffer::new(layout.width, layout.height),
+            layout,
+            recorder: rec,
+            director: Director { featured: 0, hold: 0.0 },
+        })
+    } else {
+        None
+    };
+
+    let (pov_w, pov_h) = match &broadcast {
+        Some(b) => (b.layout.tile_w, b.layout.tile_h),
+        None => (cfg.width, cfg.height),
+    };
+    let mut fbs: Vec<FrameBuffer> = (0..n).map(|_| FrameBuffer::new(pov_w, pov_h)).collect();
+    let mut jpegs: Vec<Vec<u8>> = vec![Vec::new(); n];
+    let mut telemetry: Vec<Option<DecisionTelemetry>> = vec![None; n];
 
     let record_stride = if cfg.record_fps == 0 {
         u64::MAX
@@ -422,73 +536,84 @@ fn run_match(cfg: &Config) -> Result<(), String> {
 
     while !sim.is_finished() {
         let tick_wall_start = Instant::now();
-        let should_record_tick = sim.tick % record_stride == 0;
+        let should_record_tick = record_stride != u64::MAX && sim.tick % record_stride == 0;
         let should_save_initial = sim.tick == 1;
         let should_save_mid = sim.tick == mid_sample_tick;
+        let always = should_record_tick
+            || should_save_initial
+            || should_save_mid
+            || cfg.stream_port.is_some()
+            || broadcast.is_some();
 
-        let mut actions = Vec::with_capacity(sim.agents.len());
+        let wanted: Vec<bool> = agents.iter().map(|a| always || a.wants_frame()).collect();
+        let featured = broadcast
+            .as_mut()
+            .map(|b| (b.director.featured, &mut b.featured_fb));
+        rendered_pov_frames += observe(&renderer, &sim, &mut fbs, &wanted, featured, &telemetry);
 
-        for i in 0..sim.agents.len() {
-            let need_vision = controllers[i].needs_vision_frame();
-            let need_render =
-                need_vision || should_record_tick || should_save_initial || should_save_mid || cfg.stream_port.is_some();
-
-            if need_render {
-                renderer.render_pov(&sim, i, &mut fbs[i]);
-                rendered_pov_frames += 1;
-                if need_vision || should_record_tick || cfg.stream_port.is_some() {
-                    jpegs[i] = fbs[i].encode_jpeg(72);
-                }
+        for i in 0..n {
+            if agents[i].wants_frame() || should_record_tick || cfg.stream_port.is_some() {
+                jpegs[i] = fbs[i].encode_jpeg(72);
             }
+        }
 
-            let act = if need_vision {
+        if let Some(b) = broadcast.as_mut() {
+            b.layout
+                .compose(&mut b.canvas, &sim, b.director.featured, &b.featured_fb, &fbs, &telemetry);
+            if let Some(rec) = b.recorder.as_mut() {
+                rec.push(&b.canvas);
+            }
+        }
+
+        let mut actions = Vec::with_capacity(n);
+        for i in 0..n {
+            let act = if agents[i].wants_frame() {
                 let obs = ObservationFrame {
                     tick: sim.tick,
                     agent_id: i,
-                    width: cfg.width,
-                    height: cfg.height,
+                    width: pov_w,
+                    height: pov_h,
                     jpeg_bytes: &jpegs[i],
                     png_bytes: None,
                 };
-                controllers[i].decide(&sim, i, Some(&obs))
+                agents[i].step(&sim, Some(&obs))
             } else {
-                controllers[i].decide(&sim, i, None)
+                agents[i].step(&sim, None)
             };
+            telemetry[i] = agents[i].last.clone();
+            if let (Some(log), Some(d)) = (decision_log.as_mut(), telemetry[i].as_ref()) {
+                log.write(d);
+            }
             actions.push(act);
         }
 
         let tick_log = sim.step(&actions);
-        for i in 0..sim.agents.len() {
-            let tel = controllers[i].telemetry();
-            sim.agents[i].model_label = tel.model_label;
-            sim.agents[i].model_id = tel.model_id;
-            sim.agents[i].stats.prompt_tokens = tel.prompt_tokens;
-            sim.agents[i].stats.completion_tokens = tel.completion_tokens;
-            sim.agents[i].stats.total_tokens = tel.total_tokens;
-            sim.agents[i].stats.cost_usd = tel.cost_usd;
-            sim.agents[i].stats.avg_latency_ms = tel.avg_latency_ms;
+        sync_model_stats(&mut sim, &agents);
+
+        if let Some(b) = broadcast.as_mut() {
+            b.director.update(&sim, &tick_log.new_kills);
         }
 
         if let Some(ref mut rec) = recorder {
             rec.write_tick_log(&tick_log);
             if should_record_tick {
-                for i in 0..sim.agents.len() {
+                for i in 0..n {
                     rec.record_pov_jpeg(sim.tick, sim.time, i, &jpegs[i]);
                 }
             }
             if should_save_initial {
-                for i in 0..sim.agents.len() {
+                for i in 0..n {
                     rec.save_sample_png("spawn", i, &agent_names[i], sim.tick, &fbs[i]);
                 }
             }
             if should_save_mid {
-                for i in 0..sim.agents.len().min(2) {
+                for i in 0..n.min(2) {
                     rec.save_sample_png("mid", i, &agent_names[i], sim.tick, &fbs[i]);
                 }
             }
             if !tick_log.new_kills.is_empty() {
                 for k in &tick_log.new_kills {
-                    renderer.render_pov(&sim, k.killer_id, &mut fbs[k.killer_id]);
+                    renderer.render_pov_with(&sim, k.killer_id, &mut fbs[k.killer_id], telemetry[k.killer_id].as_ref());
                     rendered_pov_frames += 1;
                 }
                 rec.maybe_save_kill_samples(&tick_log.new_kills, sim.tick, &fbs, &agent_names);
@@ -497,12 +622,12 @@ fn run_match(cfg: &Config) -> Result<(), String> {
 
         if cfg.stream_port.is_some() {
             let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-            for i in 0..sim.agents.len() {
+            for i in 0..n {
                 hub.publish_frame(i, &jpegs[i]);
             }
-            let tb_views: Vec<TwoBrainView> = controllers
+            let tb_views: Vec<TwoBrainView> = agents
                 .iter()
-                .filter_map(|c| c.two_brain_view())
+                .filter_map(|a| a.controller.two_brain_view())
                 .collect();
             hub.publish_state(&sim, rendered_pov_frames as f64 / elapsed, &tb_views);
         }
@@ -517,22 +642,13 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         }
     }
 
-    for c in &mut controllers {
-        c.finish_controller();
+    for a in &mut agents {
+        a.controller.finish_controller();
     }
-    for i in 0..sim.agents.len() {
-        let tel = controllers[i].telemetry();
-        sim.agents[i].model_label = tel.model_label;
-        sim.agents[i].model_id = tel.model_id;
-        sim.agents[i].stats.prompt_tokens = tel.prompt_tokens;
-        sim.agents[i].stats.completion_tokens = tel.completion_tokens;
-        sim.agents[i].stats.total_tokens = tel.total_tokens;
-        sim.agents[i].stats.cost_usd = tel.cost_usd;
-        sim.agents[i].stats.avg_latency_ms = tel.avg_latency_ms;
-    }
-    let final_two_brain: Vec<TwoBrainView> = controllers
+    sync_model_stats(&mut sim, &agents);
+    let final_two_brain: Vec<TwoBrainView> = agents
         .iter()
-        .filter_map(|c| c.two_brain_view())
+        .filter_map(|a| a.controller.two_brain_view())
         .collect();
     if cfg.stream_port.is_some() {
         let elapsed = start.elapsed().as_secs_f64().max(1e-6);
@@ -540,6 +656,13 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     }
 
     hub.mark_finished();
+    if let Some(log) = decision_log.as_mut() {
+        log.flush();
+    }
+    let broadcast_script = match broadcast.as_mut().and_then(|b| b.recorder.as_mut()) {
+        Some(rec) => Some((rec.finish().map_err(|e| e.to_string())?, rec.frames, rec.mjpeg_path.clone())),
+        None => None,
+    };
     let wall_secs = start.elapsed().as_secs_f64().max(1e-6);
     let scoreboard = sim.scoreboard();
     let total_kills: u32 = scoreboard.iter().map(|r| r.kills).sum();
@@ -625,6 +748,28 @@ fn run_match(cfg: &Config) -> Result<(), String> {
             tb.stats.avg_latency_ms,
             tb.context.active_directive
         );
+    }
+    println!();
+    println!("{:<8} {:<10} {:>9} {:>11} {:>8}", "AGENT", "MODEL", "DECISIONS", "MEAN_LAT_US", "INTENT");
+    for a in &agents {
+        let intent = a.last.as_ref().map(|d| d.intent.label()).unwrap_or("NONE");
+        println!(
+            "{:<8} {:<10} {:>9} {:>11} {:>8}",
+            agent_names[a.agent_id], a.model, a.decisions, a.mean_latency_us(), intent
+        );
+    }
+    if !cfg.no_record {
+        println!("Decision telemetry: {}", cfg.out_dir.join("decisions.jsonl").display());
+    }
+    if let Some((script, frames, mjpeg)) = &broadcast_script {
+        println!(
+            "Broadcast 1920x1080 @ {}fps: {} frames ({:.1}s) -> {}",
+            cfg.tick_rate,
+            frames,
+            *frames as f64 / cfg.tick_rate.max(1) as f64,
+            mjpeg.display()
+        );
+        println!("Encode on hcserver: {}", script.display());
     }
     if !summary.sample_images.is_empty() {
         println!();
