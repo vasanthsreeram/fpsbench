@@ -1,7 +1,8 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 use val_arena::controller::{
     AgentController, AgyGeminiController, BotController, ObservationFrame, VisionHttpController,
 };
@@ -9,6 +10,9 @@ use val_arena::math::Vec3;
 use val_arena::recorder::{MatchRecorder, MatchSummary, SpectatorHub};
 use val_arena::render::{FrameBuffer, Renderer};
 use val_arena::sim::{AgentAction, Simulation};
+use val_arena::two_brain::{
+    S1HarnessConfig, S2Backend, S2Settings, TwoBrainController, TwoBrainView,
+};
 
 struct Config {
     mode: String,
@@ -22,6 +26,14 @@ struct Config {
     seed: u64,
     controller: String,
     model: String,
+    s2_model: String,
+    s2_models: Vec<String>,
+    s2_interval: f32,
+    s2_cooldown: f32,
+    s2_vision: bool,
+    memory_frames: usize,
+    abilities_enabled: bool,
+    pace: Option<f32>,
     kh_item: String,
     endpoint: String,
     vision_interval: u64,
@@ -45,6 +57,14 @@ impl Default for Config {
             seed: 42,
             controller: "bot".to_string(),
             model: "nvidia/nemotron-3.5-super-vl:free".to_string(),
+            s2_model: "nvidia/nemotron-3.5-super-vl:free".to_string(),
+            s2_models: Vec::new(),
+            s2_interval: 12.0,
+            s2_cooldown: 5.0,
+            s2_vision: false,
+            memory_frames: 6,
+            abilities_enabled: false,
+            pace: None,
             kh_item: "a6e30252-5309-4f1b-9ee3-b4f3009ec29d".to_string(),
             endpoint: "https://openrouter.ai/api/v1/chat/completions".to_string(),
             vision_interval: 10,
@@ -71,8 +91,16 @@ fn print_help() {
     println!("  --record-fps <hz>        5-POV MJPEG capture rate (default: 5)");
     println!("  --out-dir <dir>          Output directory for replays/POVs (default: runs/latest)");
     println!("  --seed <u64>             Deterministic match seed (default: 42)");
-    println!("  --controller <kind>      bot | vision-kh | vision-http | agy | mixed-vision-kh | mixed-vision-http | mixed-agy");
+    println!("  --controller <kind>      bot | static-s1 | two-brain | two-brain-http | vision-kh | vision-http | agy | mixed-vision-kh | mixed-vision-http | mixed-agy");
     println!("  --model <id>             Vision model identifier");
+    println!("  --s2-model <id>          System 2 LLM model identifier (default: nvidia/nemotron-3.5-super-vl:free)");
+    println!("  --s2-models <csv>        Comma-separated S2 models for multi-model arena (agents 0..N)");
+    println!("  --s2-interval <secs>     Simulated seconds between periodic S2 updates (default: 12)");
+    println!("  --s2-cooldown <secs>     Minimum simulated seconds between S2 updates (default: 5)");
+    println!("  --memory-frames <n>      N-frame attention/memory window for System 2 (default: 6)");
+    println!("  --abilities              Enable agent abilities (disabled by default in Deathmatch)");
+    println!("  --s2-vision              Attach POV JPEG frame to S2 LLM prompts");
+    println!("  --pace <mult>            Wall-clock sim speed multiplier (0=unpaced, 1=realtime, 2=2x)");
     println!("  --kh-item <id>           Keyholder credential item ID for kh http");
     println!("  --endpoint <url>         OpenAI-compatible chat/completions URL");
     println!("  --vision-interval <n>    Ticks between vision model calls (default: 10)");
@@ -147,6 +175,44 @@ fn parse_args() -> Result<Config, String> {
             }
             "--model" => {
                 cfg.model = next_val(i)?;
+                i += 2;
+            }
+            "--s2-model" => {
+                cfg.s2_model = next_val(i)?;
+                i += 2;
+            }
+            "--s2-models" => {
+                cfg.s2_models = next_val(i)?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
+            "--s2-interval" => {
+                cfg.s2_interval = next_val(i)?.parse().map_err(|_| "invalid --s2-interval")?;
+                i += 2;
+            }
+            "--s2-cooldown" => {
+                cfg.s2_cooldown = next_val(i)?.parse().map_err(|_| "invalid --s2-cooldown")?;
+                i += 2;
+            }
+            "--memory-frames" => {
+                cfg.memory_frames = next_val(i)?
+                    .parse()
+                    .map_err(|_| "invalid --memory-frames")?;
+                i += 2;
+            }
+            "--abilities" => {
+                cfg.abilities_enabled = true;
+                i += 1;
+            }
+            "--s2-vision" => {
+                cfg.s2_vision = true;
+                i += 1;
+            }
+            "--pace" => {
+                cfg.pace = Some(next_val(i)?.parse().map_err(|_| "invalid --pace")?);
                 i += 2;
             }
             "--kh-item" => {
@@ -224,15 +290,72 @@ fn build_controllers(cfg: &Config, num_agents: usize) -> Vec<Box<dyn AgentContro
                 (idx * 4) % 20,
             ))
         };
+        let make_static_s1 = |idx: usize| -> Box<dyn AgentController> {
+            Box::new(TwoBrainController::new(
+                idx,
+                cfg.seed.wrapping_add((idx as u64 + 1) * 7919),
+                (idx * 4) % 20,
+                S1HarnessConfig::default(),
+                S2Settings {
+                    backend: S2Backend::Disabled,
+                    ..S2Settings::default()
+                },
+            ))
+        };
+        let make_two_brain = |idx: usize, use_kh: bool, model_id: String| -> Box<dyn AgentController> {
+            let s2_log = if idx == 0 {
+                cfg.out_dir.join("s2_reconfigs.jsonl")
+            } else {
+                cfg.out_dir.join(format!("s2_reconfigs_agent_{}.jsonl", idx))
+            };
+            let _ = fs::remove_file(&s2_log);
+            Box::new(TwoBrainController::new(
+                idx,
+                cfg.seed.wrapping_add((idx as u64 + 1) * 7919),
+                (idx * 4) % 20,
+                S1HarnessConfig::default(),
+                S2Settings {
+                    backend: S2Backend::Http {
+                        endpoint: cfg.endpoint.clone(),
+                        model: model_id,
+                        kh_item: if use_kh {
+                            Some(cfg.kh_item.clone())
+                        } else {
+                            None
+                        },
+                        include_vision: cfg.s2_vision,
+                    },
+                    interval_secs: cfg.s2_interval,
+                    min_cooldown_secs: cfg.s2_cooldown,
+                    memory_window: cfg.memory_frames,
+                    log_path: Some(s2_log),
+                    verbose: true,
+                },
+            ))
+        };
 
-        let ctrl = match cfg.controller.as_str() {
-            "vision-kh" => make_vision_kh(),
-            "vision-http" => make_vision_http(),
-            "agy" => make_agy(),
-            "mixed-vision-kh" if i == 0 => make_vision_kh(),
-            "mixed-vision-http" if i == 0 => make_vision_http(),
-            "mixed-agy" if i == 0 => make_agy(),
-            _ => make_bot(i),
+        let ctrl = if !cfg.s2_models.is_empty() && i < cfg.s2_models.len() {
+            let m = &cfg.s2_models[i];
+            if m.eq_ignore_ascii_case("static-s1") {
+                make_static_s1(i)
+            } else if m.eq_ignore_ascii_case("bot") {
+                make_bot(i)
+            } else {
+                make_two_brain(i, true, m.clone())
+            }
+        } else {
+            match cfg.controller.as_str() {
+                "vision-kh" => make_vision_kh(),
+                "vision-http" => make_vision_http(),
+                "agy" => make_agy(),
+                "mixed-vision-kh" if i == 0 => make_vision_kh(),
+                "mixed-vision-http" if i == 0 => make_vision_http(),
+                "mixed-agy" if i == 0 => make_agy(),
+                "static-s1" if i == 0 => make_static_s1(i),
+                "two-brain" if i == 0 => make_two_brain(i, true, cfg.s2_model.clone()),
+                "two-brain-http" if i == 0 => make_two_brain(i, false, cfg.s2_model.clone()),
+                _ => make_bot(i),
+            }
         };
         ctrls.push(ctrl);
     }
@@ -241,9 +364,16 @@ fn build_controllers(cfg: &Config, num_agents: usize) -> Vec<Box<dyn AgentContro
 }
 
 fn run_match(cfg: &Config) -> Result<(), String> {
+    fs::create_dir_all(&cfg.out_dir).map_err(|e| e.to_string())?;
     let mut sim = Simulation::new(cfg.num_agents, cfg.duration, cfg.tick_rate, cfg.seed);
+    sim.abilities_enabled = cfg.abilities_enabled;
     let renderer = Renderer::new(&sim.map);
     let mut controllers = build_controllers(cfg, sim.agents.len());
+    for i in 0..sim.agents.len() {
+        let tel = controllers[i].telemetry();
+        sim.agents[i].model_label = tel.model_label;
+        sim.agents[i].model_id = tel.model_id;
+    }
     let controller_labels: Vec<String> = controllers.iter().map(|c| c.backend_label()).collect();
     let agent_names: Vec<String> = sim
         .agents
@@ -251,7 +381,6 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         .map(|a| a.archetype.name.to_string())
         .collect();
 
-    fs::create_dir_all(&cfg.out_dir).map_err(|e| e.to_string())?;
     let mut recorder = if cfg.no_record {
         None
     } else {
@@ -259,10 +388,12 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     };
 
     let hub = SpectatorHub::new(sim.agents.len());
+    hub.set_map(&sim.map);
     if let Some(port) = cfg.stream_port {
-        hub.spawn_http_server(port)
+        let bound_port = hub
+            .spawn_http_server(port)
             .map_err(|e| format!("failed to bind spectator port {}: {}", port, e))?;
-        println!("Spectator stream listening on http://127.0.0.1:{}", port);
+        println!("Spectator stream listening on http://127.0.0.1:{}", bound_port);
     }
 
     let mut fbs: Vec<FrameBuffer> = (0..sim.agents.len())
@@ -281,7 +412,16 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     let total_ticks = (cfg.duration * cfg.tick_rate as f32).ceil() as u64;
     let mid_sample_tick = (total_ticks / 2).max(2);
 
+    let effective_pace = cfg.pace.unwrap_or_else(|| {
+        if matches!(cfg.controller.as_str(), "two-brain" | "two-brain-http") {
+            2.0
+        } else {
+            0.0
+        }
+    });
+
     while !sim.is_finished() {
+        let tick_wall_start = Instant::now();
         let should_record_tick = sim.tick % record_stride == 0;
         let should_save_initial = sim.tick == 1;
         let should_save_mid = sim.tick == mid_sample_tick;
@@ -318,6 +458,16 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         }
 
         let tick_log = sim.step(&actions);
+        for i in 0..sim.agents.len() {
+            let tel = controllers[i].telemetry();
+            sim.agents[i].model_label = tel.model_label;
+            sim.agents[i].model_id = tel.model_id;
+            sim.agents[i].stats.prompt_tokens = tel.prompt_tokens;
+            sim.agents[i].stats.completion_tokens = tel.completion_tokens;
+            sim.agents[i].stats.total_tokens = tel.total_tokens;
+            sim.agents[i].stats.cost_usd = tel.cost_usd;
+            sim.agents[i].stats.avg_latency_ms = tel.avg_latency_ms;
+        }
 
         if let Some(ref mut rec) = recorder {
             rec.write_tick_log(&tick_log);
@@ -350,8 +500,43 @@ fn run_match(cfg: &Config) -> Result<(), String> {
             for i in 0..sim.agents.len() {
                 hub.publish_frame(i, &jpegs[i]);
             }
-            hub.publish_state(&sim, rendered_pov_frames as f64 / elapsed);
+            let tb_views: Vec<TwoBrainView> = controllers
+                .iter()
+                .filter_map(|c| c.two_brain_view())
+                .collect();
+            hub.publish_state(&sim, rendered_pov_frames as f64 / elapsed, &tb_views);
         }
+
+        if effective_pace > 0.0 {
+            let target_ms = (sim.dt / effective_pace) * 1000.0;
+            let target_dur = Duration::from_secs_f32((target_ms / 1000.0).max(0.0));
+            let spent = tick_wall_start.elapsed();
+            if target_dur > spent {
+                thread::sleep(target_dur - spent);
+            }
+        }
+    }
+
+    for c in &mut controllers {
+        c.finish_controller();
+    }
+    for i in 0..sim.agents.len() {
+        let tel = controllers[i].telemetry();
+        sim.agents[i].model_label = tel.model_label;
+        sim.agents[i].model_id = tel.model_id;
+        sim.agents[i].stats.prompt_tokens = tel.prompt_tokens;
+        sim.agents[i].stats.completion_tokens = tel.completion_tokens;
+        sim.agents[i].stats.total_tokens = tel.total_tokens;
+        sim.agents[i].stats.cost_usd = tel.cost_usd;
+        sim.agents[i].stats.avg_latency_ms = tel.avg_latency_ms;
+    }
+    let final_two_brain: Vec<TwoBrainView> = controllers
+        .iter()
+        .filter_map(|c| c.two_brain_view())
+        .collect();
+    if cfg.stream_port.is_some() {
+        let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+        hub.publish_state(&sim, rendered_pov_frames as f64 / elapsed, &final_two_brain);
     }
 
     hub.mark_finished();
@@ -388,10 +573,16 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         scoreboard: scoreboard.clone(),
         sample_images,
         pov_streams,
+        two_brain: final_two_brain.clone(),
     };
 
     if let Some(ref mut rec) = recorder {
         rec.finish(&summary).map_err(|e| e.to_string())?;
+    } else {
+        let summary_json =
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string());
+        fs::write(cfg.out_dir.join("match_summary.json"), summary_json)
+            .map_err(|e| e.to_string())?;
     }
 
     println!("=== VAL-ARENA MATCH COMPLETE ===");
@@ -418,6 +609,21 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         println!(
             "{:<8} {:<10} {:>5} {:>5} {:>5} {:>6} {:>6} {:>7.0} {:>5}",
             r.name, r.role, r.kills, r.deaths, r.headshots, r.shots_fired, r.hits, r.damage_dealt, r.abilities_used
+        );
+    }
+    for tb in &final_two_brain {
+        println!();
+        println!(
+            "TWO-BRAIN [agent {}]: enabled={} model={} version={} calls={} valid_reconfigs={} failed={} avg_latency={}ms directive={}",
+            tb.agent_id,
+            tb.stats.enabled,
+            tb.stats.model,
+            tb.version,
+            tb.stats.calls,
+            tb.stats.valid_reconfigs,
+            tb.stats.failed_calls,
+            tb.stats.avg_latency_ms,
+            tb.context.active_directive
         );
     }
     if !summary.sample_images.is_empty() {

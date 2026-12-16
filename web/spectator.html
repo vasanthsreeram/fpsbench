@@ -1,0 +1,994 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>val-arena | Tactical AI Deathmatch</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap');
+:root {
+  --bg: #0f1218;
+  --surface: #171c26;
+  --well: #111620;
+  --border: #2a3346;
+  --border-strong: #3a4660;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --sky: #1cb0f6;
+  --sky-lip: #0e82ba;
+  --mint: #22c55e;
+  --amber: #f59e0b;
+  --coral: #ef4444;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  line-height: 1.45;
+}
+.mono {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+}
+.hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 2px solid var(--border-strong);
+  background: var(--surface);
+  padding: 20px 24px;
+  margin-bottom: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.hero-bg {
+  position: absolute;
+  inset: 0;
+  background: url('/assets/haven_backdrop.jpg') center/cover no-repeat;
+  opacity: 0.22;
+  pointer-events: none;
+}
+.hero-left, .hero-right {
+  position: relative;
+  z-index: 1;
+}
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.brand-title {
+  margin: 0;
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  border: 2px solid var(--border-strong);
+  background: rgba(15, 18, 24, 0.85);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.pill-mint {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+}
+.pill-amber {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+}
+.pill-sky {
+  border-color: #1cb0f6;
+  background: rgba(28, 176, 246, 0.12);
+  color: #7dd3fc;
+}
+.hero-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.hero-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.stat-chip {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 2px solid var(--border);
+  background: rgba(15, 18, 24, 0.88);
+  min-width: 112px;
+}
+.stat-k {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.stat-v {
+  font-size: 18px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+.btn {
+  appearance: none;
+  cursor: pointer;
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 10px 18px;
+  border-radius: 12px;
+  border: 2px solid var(--border-strong);
+  border-bottom-width: 4px;
+  background: var(--surface);
+  color: var(--text);
+  transition: transform 120ms cubic-bezier(0.2, 0.9, 0.3, 1.1), border-color 140ms ease, background 140ms ease;
+}
+.btn:hover {
+  border-color: var(--sky);
+}
+.btn:active {
+  transform: translateY(2px);
+  border-bottom-width: 2px;
+}
+.btn.active {
+  background: var(--sky);
+  border-color: var(--sky-lip);
+  border-bottom-color: var(--sky-lip);
+  color: #06131c;
+}
+.panel { display: none; }
+.panel.active { display: block; }
+.pov-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 1100px) {
+  .pov-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .pov-grid { grid-template-columns: 1fr; }
+}
+.card {
+  background: var(--surface);
+  border: 2px solid var(--border);
+  border-radius: 16px;
+  padding: 16px;
+}
+.pov-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pov-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.agent-id {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.portrait {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  border: 2px solid var(--border-strong);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.agent-name {
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.15;
+}
+.model-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  border: 2px solid var(--border-strong);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  display: inline-block;
+}
+.cost-box {
+  text-align: right;
+  flex-shrink: 0;
+}
+.cost-usd {
+  font-size: 14px;
+  font-weight: 700;
+  color: #86efac;
+}
+.cost-tok {
+  font-size: 11px;
+  color: var(--muted);
+}
+.pov-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  border: 2px solid var(--border);
+  background: var(--well);
+  object-fit: cover;
+  display: block;
+}
+.pov-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pov-kda {
+  font-weight: 700;
+  color: var(--text);
+}
+.feed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.feed-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 2px solid var(--border);
+  background: var(--well);
+  font-size: 13px;
+}
+.view3d-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+}
+@media (max-width: 1024px) {
+  .view3d-wrap { grid-template-columns: 1fr; }
+}
+.canvas-card {
+  padding: 16px;
+}
+.canvas-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.control-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 10px;
+}
+#arena3d {
+  width: 100%;
+  height: 540px;
+  border-radius: 12px;
+  border: 2px solid var(--border);
+  background: #0c1017;
+  display: block;
+  cursor: grab;
+}
+#arena3d:active { cursor: grabbing; }
+.section-title {
+  margin: 0 0 12px;
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th, td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+th {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 700;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+.tb-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 16px;
+}
+@media (max-width: 960px) {
+  .tb-grid { grid-template-columns: 1fr; }
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.kv {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 2px solid var(--border);
+  background: var(--well);
+}
+.kv-k {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  font-weight: 700;
+}
+.kv-v {
+  font-size: 15px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+.bar-row {
+  display: grid;
+  grid-template-columns: 150px 1fr 72px;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.bar-track {
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--well);
+  border: 2px solid var(--border);
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--sky);
+  transition: width 200ms ease;
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hero">
+    <div class="hero-bg"></div>
+    <div class="hero-left">
+      <div class="brand-row">
+        <h1 class="brand-title">VAL-ARENA</h1>
+        <span class="pill pill-mint" id="mode-pill">DEATHMATCH · PURE GUNPLAY</span>
+        <span class="pill pill-sky" id="live-pill">LIVE</span>
+      </div>
+      <p class="hero-sub">Haven 3-Site Tactical FPS Benchmark · Two-Brain (System 1 + Async System 2) &amp; Multi-Model Arena</p>
+    </div>
+    <div class="hero-right hero-stats">
+      <div class="stat-chip">
+        <div class="stat-k">Clock</div>
+        <div class="stat-v mono" id="stat-clock">00:00</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-k">Tick / FPS</div>
+        <div class="stat-v mono" id="stat-fps">0 · 0.0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-k">Leader</div>
+        <div class="stat-v" id="stat-leader">--</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-k">Total Cost</div>
+        <div class="stat-v mono" id="stat-cost" style="color:#86efac">$0.0000</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="btn active" data-tab="pov">5-POV Arena</button>
+    <button class="btn" data-tab="view3d">3D Arena View</button>
+    <button class="btn" data-tab="twobrain">Two-Brain &amp; Scoreboard</button>
+    <button class="btn" data-tab="leaderboard">Model Leaderboard</button>
+  </div>
+
+  <section id="tab-pov" class="panel active">
+    <div class="pov-grid" id="pov-grid"></div>
+  </section>
+
+  <section id="tab-view3d" class="panel">
+    <div class="view3d-wrap">
+      <div class="card canvas-card">
+        <div class="canvas-controls">
+          <div class="control-group">
+            <button class="btn btn-sm active" id="cam-orbit">Orbit Camera</button>
+            <button class="btn btn-sm" id="cam-iso">Tactical Iso</button>
+            <button class="btn btn-sm" id="cam-top">Top-Down</button>
+            <button class="btn btn-sm" id="cam-follow">Follow Agent 0</button>
+          </div>
+          <span class="pill mono" id="cam-info">Drag to orbit · Scroll to zoom</span>
+        </div>
+        <canvas id="arena3d" width="960" height="540"></canvas>
+      </div>
+      <div class="card">
+        <h2 class="section-title">Live Agents in 3D</h2>
+        <div id="agents-3d-list" class="feed-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-twobrain" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h2 class="section-title">Live Match Scoreboard</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Agent &amp; Model</th>
+              <th>K / D</th>
+              <th>K/D Ratio</th>
+              <th>HS%</th>
+              <th>DMG</th>
+              <th>Weapon</th>
+              <th>Zone</th>
+              <th>Latency</th>
+              <th>Tokens</th>
+              <th>Cost ($)</th>
+            </tr>
+          </thead>
+          <tbody id="sb-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="tb-grid">
+      <div class="card">
+        <h2 class="section-title">System 1 Live Harness</h2>
+        <div id="tb-harness" class="kv-grid"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">System 2 Reconfiguration Log</h2>
+        <div id="tb-log" class="feed-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-leaderboard" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h2 class="section-title">AI Model Comparison Leaderboard</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Model</th>
+              <th>K / D</th>
+              <th>K/D Ratio</th>
+              <th>ADR</th>
+              <th>HS%</th>
+              <th>Win Rate</th>
+              <th>Avg Latency</th>
+              <th>Total Cost ($)</th>
+            </tr>
+          </thead>
+          <tbody id="lb-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2 class="section-title">Memory Window Ablation (N-Frame Attention)</h2>
+      <div id="ablation-bars"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const AGENT_PORTRAITS = {
+  VEX: '/assets/portraits/vex.jpg',
+  SOL: '/assets/portraits/sol.jpg',
+  ECHO: '/assets/portraits/echo.jpg',
+  VEIL: '/assets/portraits/veil.jpg',
+  AEGIS: '/assets/portraits/aegis.jpg',
+};
+let latestState = null;
+let mapData = null;
+let leaderboardData = null;
+let activeTab = 'pov';
+let camMode = 'orbit';
+let camYaw = 0.65;
+let camPitch = 0.62;
+let camDist = 52;
+let dragging = false;
+let lastMouse = [0, 0];
+let povCardsInitialized = false;
+
+document.querySelectorAll('.tabs .btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('.tabs .btn').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + activeTab));
+    if (activeTab === 'view3d') draw3D();
+  });
+});
+
+function setCamMode(mode) {
+  camMode = mode;
+  ['orbit', 'iso', 'top', 'follow'].forEach(m => {
+    const el = document.getElementById('cam-' + m);
+    if (el) el.classList.toggle('active', m === mode);
+  });
+  if (mode === 'iso') { camYaw = 0.78; camPitch = 0.62; camDist = 50; }
+  if (mode === 'top') { camYaw = 0.0; camPitch = 1.48; camDist = 58; }
+  if (mode === 'orbit') { camYaw = 0.65; camPitch = 0.58; camDist = 52; }
+  draw3D();
+}
+document.getElementById('cam-orbit').onclick = () => setCamMode('orbit');
+document.getElementById('cam-iso').onclick = () => setCamMode('iso');
+document.getElementById('cam-top').onclick = () => setCamMode('top');
+document.getElementById('cam-follow').onclick = () => setCamMode('follow');
+
+const canvas = document.getElementById('arena3d');
+canvas.addEventListener('mousedown', e => { dragging = true; lastMouse = [e.clientX, e.clientY]; });
+window.addEventListener('mouseup', () => { dragging = false; });
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastMouse[0];
+  const dy = e.clientY - lastMouse[1];
+  lastMouse = [e.clientX, e.clientY];
+  camYaw += dx * 0.008;
+  camPitch = Math.max(0.2, Math.min(1.52, camPitch + dy * 0.008));
+  draw3D();
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  camDist = Math.max(18, Math.min(95, camDist + e.deltaY * 0.04));
+  draw3D();
+}, { passive: false });
+
+function rgbCss(rgb, alpha = 1) {
+  if (!rgb) return `rgba(28,176,246,${alpha})`;
+  return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
+}
+
+function fmtClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+}
+
+function renderPovGrid(state) {
+  const grid = document.getElementById('pov-grid');
+  const agents = [...(state.scoreboard || [])].sort((a, b) => a.id - b.id);
+  if (!povCardsInitialized && agents.length > 0) {
+    grid.innerHTML = '';
+    agents.forEach(a => {
+      const card = document.createElement('div');
+      card.className = 'card pov-card';
+      card.id = 'pov-card-' + a.id;
+      card.style.borderColor = rgbCss(a.primary_rgb, 0.75);
+      card.innerHTML = `
+        <div class="pov-head">
+          <div class="agent-id">
+            <img class="portrait" src="${AGENT_PORTRAITS[a.name] || ''}" alt="${a.name}" style="border-color:${rgbCss(a.primary_rgb, 1)}">
+            <div>
+              <div class="agent-name">${a.name} <span style="color:var(--muted);font-size:12px;font-weight:600">${a.role}</span></div>
+              <div class="model-badge" id="badge-${a.id}" style="border-color:${rgbCss(a.primary_rgb, 0.9)};background:${rgbCss(a.primary_rgb, 0.14)}">
+                <span class="dot" style="background:${rgbCss(a.primary_rgb, 1)}"></span>
+                <span id="model-${a.id}">${a.model_label}</span>
+              </div>
+            </div>
+          </div>
+          <div class="cost-box mono">
+            <div class="cost-usd" id="cost-${a.id}">$0.0000</div>
+            <div class="cost-tok" id="tok-${a.id}">0 tok</div>
+          </div>
+        </div>
+        <img class="pov-frame" id="img-${a.id}" src="/pov/${a.id}.jpg" alt="${a.name} POV">
+        <div class="pov-foot mono">
+          <span class="pov-kda" id="kda-${a.id}">0K / 0D · 0% HS</span>
+          <span id="meta-${a.id}">Vandal · Mid</span>
+        </div>
+      `;
+      grid.appendChild(card);
+    });
+    const feedCard = document.createElement('div');
+    feedCard.className = 'card pov-card';
+    feedCard.innerHTML = `
+      <h2 class="section-title" style="margin:0">Live Killfeed &amp; S2 Pulse</h2>
+      <div id="pov-directive" class="pill pill-amber">DIRECTIVE: BALANCED_ROAM</div>
+      <div id="pov-killfeed" class="feed-list"></div>
+    `;
+    grid.appendChild(feedCard);
+    povCardsInitialized = true;
+  }
+
+  const ts = Date.now();
+  agents.forEach(a => {
+    const mEl = document.getElementById('model-' + a.id);
+    const cEl = document.getElementById('cost-' + a.id);
+    const tEl = document.getElementById('tok-' + a.id);
+    const kEl = document.getElementById('kda-' + a.id);
+    const metaEl = document.getElementById('meta-' + a.id);
+    const imgEl = document.getElementById('img-' + a.id);
+    if (mEl) mEl.textContent = a.model_label || a.model_id;
+    if (cEl) cEl.textContent = '$' + Number(a.cost_usd || 0).toFixed(4);
+    if (tEl) tEl.textContent = `${a.total_tokens || 0} tok · ${a.avg_latency_ms || 0}ms`;
+    const hs = a.kills > 0 ? Math.round((a.headshots / a.kills) * 100) : 0;
+    if (kEl) kEl.textContent = `${a.kills}K / ${a.deaths}D · ${hs}% HS · ${Math.round(a.hp)}HP`;
+    if (metaEl) metaEl.textContent = `${a.weapon} · ${a.zone}${a.grounded ? '' : ' · AIR'}`;
+    if (imgEl && activeTab === 'pov') imgEl.src = `/pov/${a.id}.jpg?t=${ts}`;
+  });
+
+  const kf = document.getElementById('pov-killfeed');
+  if (kf) {
+    kf.innerHTML = (state.killfeed || []).slice(0, 6).map(k =>
+      `<div class="feed-item mono"><strong>${k.killer_name}</strong> [${k.weapon}${k.headshot ? ' HS' : ''}] &rarr; ${k.victim_name} <span style="color:var(--muted)">(${k.zone})</span></div>`
+    ).join('') || '<div class="feed-item" style="color:var(--muted)">Waiting for first duel...</div>';
+  }
+  const tb = (state.two_brain || [])[0];
+  const dirEl = document.getElementById('pov-directive');
+  if (dirEl && tb) {
+    dirEl.textContent = `S2 v${tb.version}: ${tb.context.active_directive} · mem=${tb.stats.memory_window}f`;
+  }
+}
+
+function renderScoreboardAndTwoBrain(state) {
+  const tbody = document.getElementById('sb-body');
+  const rows = state.scoreboard || [];
+  tbody.innerHTML = rows.map(a => {
+    const kd = a.deaths > 0 ? (a.kills / a.deaths).toFixed(2) : Number(a.kills).toFixed(2);
+    const hs = a.kills > 0 ? Math.round((a.headshots / a.kills) * 100) : 0;
+    return `
+      <tr>
+        <td>
+          <div style="display:flex;align-items:center;gap:10px">
+            <img class="portrait" style="width:32px;height:32px;border-radius:8px;border-color:${rgbCss(a.primary_rgb)}" src="${AGENT_PORTRAITS[a.name] || ''}">
+            <div>
+              <strong>${a.name}</strong>
+              <span class="model-badge" style="margin-left:6px;border-color:${rgbCss(a.primary_rgb)};background:${rgbCss(a.primary_rgb, 0.14)}">${a.model_label}</span>
+            </div>
+          </div>
+        </td>
+        <td class="mono">${a.kills} / ${a.deaths}</td>
+        <td class="mono"><strong>${kd}</strong></td>
+        <td class="mono">${hs}%</td>
+        <td class="mono">${Math.round(a.damage_dealt)}</td>
+        <td class="mono">${a.weapon}</td>
+        <td>${a.zone}</td>
+        <td class="mono">${a.avg_latency_ms || 0}ms</td>
+        <td class="mono">${a.total_tokens || 0}</td>
+        <td class="mono" style="color:#86efac">$${Number(a.cost_usd || 0).toFixed(4)}</td>
+      </tr>
+    `;
+  }).join('');
+
+  const tb = (state.two_brain || [])[0];
+  const hEl = document.getElementById('tb-harness');
+  const lEl = document.getElementById('tb-log');
+  if (!tb) {
+    hEl.innerHTML = '<div class="kv"><div class="kv-k">Status</div><div class="kv-v">No Two-Brain agent active</div></div>';
+    lEl.innerHTML = '';
+    return;
+  }
+  const c = tb.config;
+  const items = [
+    ['Directive', tb.context.active_directive],
+    ['Model', tb.stats.model],
+    ['Memory Window', tb.stats.memory_window + ' frames'],
+    ['Reconfigs', `${tb.stats.valid_reconfigs} / ${tb.stats.calls} (${tb.stats.avg_latency_ms}ms)`],
+    ['Aggression', Number(c.aggression).toFixed(2)],
+    ['Preferred Range', Number(c.preferred_range).toFixed(1) + 'm'],
+    ['Peek Style', c.peek_style],
+    ['Burst/Tap Dist', Number(c.burst_vs_tap_dist).toFixed(1) + 'm'],
+    ['Head Bias', Number(c.aim_head_bias).toFixed(2)],
+    ['Preaim Sens', Number(c.preaim_sensitivity).toFixed(2)],
+    ['Weapon Choice', c.weapon_choice || 'Auto'],
+    ['Zone Pref', c.zone_preference || 'Roam'],
+  ];
+  hEl.innerHTML = items.map(([k, v]) => `<div class="kv"><div class="kv-k">${k}</div><div class="kv-v mono">${v}</div></div>`).join('');
+  lEl.innerHTML = (tb.recent_decisions || []).slice().reverse().slice(0, 6).map(d => `
+    <div class="feed-item">
+      <div class="mono" style="font-size:12px;color:#7dd3fc">v${d.new_version} · t=${Number(d.timestamp_sim_secs).toFixed(1)}s · ${d.trigger} · ${d.latency_ms}ms</div>
+      <div style="margin-top:4px">${d.rationale || d.error || 'No change'}</div>
+    </div>
+  `).join('') || '<div class="feed-item" style="color:var(--muted)">Waiting for first System 2 decision...</div>';
+}
+
+function renderLeaderboard() {
+  const tbody = document.getElementById('lb-body');
+  const abEl = document.getElementById('ablation-bars');
+  const models = (leaderboardData && leaderboardData.models) ? leaderboardData.models : [];
+  if (models.length === 0 && latestState && latestState.scoreboard) {
+    tbody.innerHTML = latestState.scoreboard.map((a, idx) => {
+      const kd = a.deaths > 0 ? (a.kills / a.deaths).toFixed(2) : Number(a.kills).toFixed(2);
+      const hs = a.kills > 0 ? Math.round((a.headshots / a.kills) * 100) : 0;
+      const adr = (a.damage_dealt / Math.max(a.deaths + 1, 1)).toFixed(1);
+      return `<tr><td class="mono">#${idx + 1}</td><td><strong>${a.name} · ${a.model_label}</strong></td><td class="mono">${a.kills}/${a.deaths}</td><td class="mono"><strong>${kd}</strong></td><td class="mono">${adr}</td><td class="mono">${hs}%</td><td class="mono">--</td><td class="mono">${a.avg_latency_ms}ms</td><td class="mono" style="color:#86efac">$${Number(a.cost_usd || 0).toFixed(4)}</td></tr>`;
+    }).join('');
+  } else {
+    tbody.innerHTML = models.map((m, idx) => `
+      <tr>
+        <td class="mono"><strong>#${idx + 1}</strong></td>
+        <td><strong>${m.model_label}</strong> <span style="color:var(--muted);font-size:12px" class="mono">${m.model_id}</span></td>
+        <td class="mono">${m.kills} / ${m.deaths}</td>
+        <td class="mono"><strong>${Number(m.kd).toFixed(3)}</strong></td>
+        <td class="mono">${Number(m.adr).toFixed(1)}</td>
+        <td class="mono">${Number(m.hs_pct).toFixed(1)}%</td>
+        <td class="mono">${Number(m.win_rate_pct).toFixed(0)}%</td>
+        <td class="mono">${Math.round(m.avg_latency_ms)}ms</td>
+        <td class="mono" style="color:#86efac">$${Number(m.cost_usd || 0).toFixed(4)}</td>
+      </tr>
+    `).join('');
+  }
+
+  const ab = (leaderboardData && leaderboardData.memory_ablation) ? leaderboardData.memory_ablation : [];
+  if (ab.length === 0) {
+    abEl.innerHTML = '<div style="color:var(--muted);font-size:13px">Run memory-window ablation to populate runs/leaderboard.json.</div>';
+  } else {
+    const maxKd = Math.max(1.5, ...ab.map(x => Number(x.kd || 0)));
+    abEl.innerHTML = ab.map(x => {
+      const pct = Math.min(100, (Number(x.kd || 0) / maxKd) * 100);
+      return `
+        <div class="bar-row mono">
+          <div><strong>${x.window_frames} frames</strong> (${x.kills}/${x.deaths})</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%"></div></div>
+          <div>${Number(x.kd).toFixed(2)} K/D</div>
+        </div>
+      `;
+    }).join('');
+  }
+}
+
+function draw3D() {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.fillStyle = '#0c1017';
+  ctx.fillRect(0, 0, W, H);
+  if (!mapData) return;
+
+  let target = [mapData.width * 0.5, 1.5, mapData.depth * 0.5];
+  if (camMode === 'follow' && latestState && latestState.scoreboard) {
+    const a0 = latestState.scoreboard.find(a => a.id === 0);
+    if (a0 && a0.pos) target = [a0.pos[0], a0.pos[1] + 1.5, a0.pos[2]];
+  }
+
+  const eye = [
+    target[0] + Math.sin(camYaw) * Math.cos(camPitch) * camDist,
+    target[1] + Math.sin(camPitch) * camDist,
+    target[2] + Math.cos(camYaw) * Math.cos(camPitch) * camDist,
+  ];
+  const fwd = normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+  const right = normalize(cross(fwd, [0, 1, 0]));
+  const up = cross(right, fwd);
+  const focal = W * 0.85;
+
+  function project(p) {
+    const rx = p[0] - eye[0], ry = p[1] - eye[1], rz = p[2] - eye[2];
+    const cx = rx * right[0] + ry * right[1] + rz * right[2];
+    const cy = rx * up[0] + ry * up[1] + rz * up[2];
+    const cz = rx * fwd[0] + ry * fwd[1] + rz * fwd[2];
+    if (cz < 0.5) return null;
+    return [W * 0.5 + (cx / cz) * focal, H * 0.5 - (cy / cz) * focal, cz];
+  }
+
+  const floorPts = [
+    [0, 0, 0], [mapData.width, 0, 0], [mapData.width, 0, mapData.depth], [0, 0, mapData.depth]
+  ].map(project);
+  if (floorPts.every(Boolean)) {
+    ctx.beginPath();
+    ctx.moveTo(floorPts[0][0], floorPts[0][1]);
+    for (let i = 1; i < 4; i++) ctx.lineTo(floorPts[i][0], floorPts[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = '#182030';
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  const zones = [
+    { name: 'A SITE', x: 10, z: 16, col: 'rgba(216,118,68,0.22)' },
+    { name: 'B SITE', x: 30, z: 16, col: 'rgba(78,138,196,0.22)' },
+    { name: 'C SITE', x: 49, z: 16, col: 'rgba(72,166,122,0.22)' },
+    { name: 'MID', x: 30, z: 30, col: 'rgba(204,170,92,0.18)' },
+    { name: 'GARAGE', x: 44, z: 26, col: 'rgba(166,114,72,0.18)' },
+  ];
+  zones.forEach(z => {
+    const p = project([z.x, 0.1, z.z]);
+    if (p) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(z.name, p[0], p[1]);
+    }
+  });
+
+  const faces = [];
+  for (const b of mapData.boxes || []) {
+    const [x0, y0, z0] = b.min;
+    const [x1, y1, z1] = b.max;
+    const c = b.color || [120, 130, 145];
+    const quads = [
+      { pts: [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], shade: 1.08 },
+      { pts: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], shade: 0.90 },
+      { pts: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], shade: 0.72 },
+      { pts: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], shade: 0.80 },
+      { pts: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], shade: 0.86 },
+    ];
+    for (const q of quads) {
+      const proj = q.pts.map(project);
+      if (proj.some(p => !p)) continue;
+      const depth = (proj[0][2] + proj[1][2] + proj[2][2] + proj[3][2]) * 0.25;
+      faces.push({
+        depth,
+        proj,
+        fill: `rgb(${Math.min(255, Math.round(c[0] * q.shade))},${Math.min(255, Math.round(c[1] * q.shade))},${Math.min(255, Math.round(c[2] * q.shade))})`,
+        stroke: 'rgba(15,18,24,0.45)',
+      });
+    }
+  }
+  faces.sort((a, b) => b.depth - a.depth);
+  for (const f of faces) {
+    ctx.beginPath();
+    ctx.moveTo(f.proj[0][0], f.proj[0][1]);
+    ctx.lineTo(f.proj[1][0], f.proj[1][1]);
+    ctx.lineTo(f.proj[2][0], f.proj[2][1]);
+    ctx.lineTo(f.proj[3][0], f.proj[3][1]);
+    ctx.closePath();
+    ctx.fillStyle = f.fill;
+    ctx.fill();
+    ctx.strokeStyle = f.stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  const agents = (latestState && latestState.scoreboard) ? latestState.scoreboard : [];
+  const listEl = document.getElementById('agents-3d-list');
+  if (listEl) {
+    listEl.innerHTML = [...agents].sort((a, b) => a.id - b.id).map(a => `
+      <div class="feed-item" style="border-color:${rgbCss(a.primary_rgb, 0.8)}">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>${a.name} · ${a.model_label}</strong>
+          <span class="mono" style="color:#86efac">$${Number(a.cost_usd || 0).toFixed(4)}</span>
+        </div>
+        <div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px">
+          ${a.kills}K/${a.deaths}D · ${a.weapon} · ${a.zone} · y=${Number((a.pos && a.pos[1]) || 0).toFixed(2)}m
+        </div>
+      </div>
+    `).join('');
+  }
+
+  for (const a of agents) {
+    if (!a.alive || !a.pos) continue;
+    const base = project([a.pos[0], a.pos[1], a.pos[2]]);
+    const head = project([a.pos[0], a.pos[1] + 1.8, a.pos[2]]);
+    const look = project([
+      a.pos[0] + Math.sin(a.yaw) * 4.5,
+      a.pos[1] + 1.4,
+      a.pos[2] + Math.cos(a.yaw) * 4.5,
+    ]);
+    if (!base || !head) continue;
+    if (look) {
+      ctx.beginPath();
+      ctx.moveTo(head[0], head[1]);
+      ctx.lineTo(look[0], look[1]);
+      ctx.strokeStyle = rgbCss(a.primary_rgb, 0.85);
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(base[0], base[1]);
+    ctx.lineTo(head[0], head[1]);
+    ctx.strokeStyle = rgbCss(a.primary_rgb, 1);
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(head[0], head[1], 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = rgbCss(a.primary_rgb, 1);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const tag = `${a.name} · ${a.model_label}`;
+    ctx.font = '700 11px "Inter", sans-serif';
+    const tw = ctx.measureText(tag).width + 12;
+    ctx.fillStyle = 'rgba(15,18,24,0.92)';
+    ctx.strokeStyle = rgbCss(a.primary_rgb, 1);
+    ctx.lineWidth = 2;
+    ctx.fillRect(head[0] - tw * 0.5, head[1] - 28, tw, 18);
+    ctx.strokeRect(head[0] - tw * 0.5, head[1] - 28, tw, 18);
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.fillText(tag, head[0], head[1] - 15);
+  }
+}
+
+function normalize(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    const st = await r.json();
+    latestState = st;
+    document.getElementById('stat-clock').textContent = fmtClock(st.remaining);
+    document.getElementById('stat-fps').textContent = `${st.tick || 0} · ${Number(st.fps || 0).toFixed(1)}`;
+    const sb = st.scoreboard || [];
+    if (sb.length > 0) {
+      document.getElementById('stat-leader').textContent = `${sb[0].name} (${sb[0].kills}K)`;
+      const totalCost = sb.reduce((acc, x) => acc + Number(x.cost_usd || 0), 0);
+      document.getElementById('stat-cost').textContent = '$' + totalCost.toFixed(4);
+    }
+    const mp = document.getElementById('mode-pill');
+    if (mp) mp.textContent = st.abilities_enabled ? 'ARENA · ABILITIES ON' : 'DEATHMATCH · PURE GUNPLAY';
+    renderPovGrid(st);
+    renderScoreboardAndTwoBrain(st);
+    if (activeTab === 'view3d') draw3D();
+    if (activeTab === 'leaderboard') renderLeaderboard();
+  } catch (e) {}
+}
+
+async function init() {
+  try { mapData = await (await fetch('/api/map')).json(); } catch (e) {}
+  try { leaderboardData = await (await fetch('/api/leaderboard')).json(); } catch (e) {}
+  await pollState();
+  renderLeaderboard();
+  setInterval(pollState, 450);
+  setInterval(async () => {
+    try { leaderboardData = await (await fetch('/api/leaderboard')).json(); renderLeaderboard(); } catch (e) {}
+  }, 4000);
+}
+init();
+</script>
+</body>
+</html>

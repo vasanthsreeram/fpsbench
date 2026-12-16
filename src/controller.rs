@@ -35,6 +35,61 @@ pub struct ObservationFrame<'a> {
     pub png_bytes: Option<&'a [u8]>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompletionUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ControllerTelemetry {
+    pub model_label: String,
+    pub model_id: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub avg_latency_ms: u64,
+}
+
+pub fn pretty_model_name(model_id: &str) -> String {
+    let low = model_id.to_ascii_lowercase();
+    if low == "bot" {
+        return "Tactical Bot".to_string();
+    }
+    if low == "static-s1" {
+        return "Static S1".to_string();
+    }
+    if low.contains("nemotron-3.5-super") {
+        return "Nemotron 3.5 Super".to_string();
+    }
+    if low.contains("nemotron-3.5-lightning") {
+        return "Nemotron 3.5 Lightning".to_string();
+    }
+    if low.contains("nemotron-3-ultra") {
+        return "Nemotron 3 Ultra".to_string();
+    }
+    if low.contains("nemotron-3-nano") {
+        return "Nemotron 3 Nano".to_string();
+    }
+    if low.contains("gemma-4-31b") {
+        return "Gemma 4 31B".to_string();
+    }
+    if low.contains("gemma-4-26b") {
+        return "Gemma 4 26B".to_string();
+    }
+    if low.contains("glm-5.3") {
+        return "GLM 5.3".to_string();
+    }
+    if low.contains("deepseek") {
+        return "DeepSeek".to_string();
+    }
+    let tail = model_id.rsplit('/').next().unwrap_or(model_id);
+    tail.trim_end_matches(":free").to_string()
+}
+
 pub trait AgentController {
     fn decide(
         &mut self,
@@ -48,6 +103,21 @@ pub trait AgentController {
     }
 
     fn backend_label(&self) -> String;
+
+    fn telemetry(&self) -> ControllerTelemetry {
+        let lbl = self.backend_label();
+        ControllerTelemetry {
+            model_label: pretty_model_name(&lbl),
+            model_id: lbl,
+            ..ControllerTelemetry::default()
+        }
+    }
+
+    fn two_brain_view(&self) -> Option<crate::two_brain::TwoBrainView> {
+        None
+    }
+
+    fn finish_controller(&mut self) {}
 }
 
 pub fn parse_action_from_text(raw: &str) -> Result<AgentAction, String> {
@@ -100,6 +170,12 @@ pub fn parse_action_from_text(raw: &str) -> Result<AgentAction, String> {
     if let Some(v) = obj.get("crouch") {
         act.crouch = parse_bool(v);
     }
+    if let Some(v) = obj.get("walk") {
+        act.walk = parse_bool(v);
+    }
+    if let Some(v) = obj.get("jump") {
+        act.jump = parse_bool(v);
+    }
     if let Some(v) = obj.get("switch_weapon") {
         if let Some(s) = v.as_str() {
             if WeaponKind::from_str_loose(s).is_some() {
@@ -130,7 +206,7 @@ pub fn parse_action_from_text(raw: &str) -> Result<AgentAction, String> {
     Ok(act)
 }
 
-fn extract_json_object(s: &str) -> Option<&str> {
+pub fn extract_json_object(s: &str) -> Option<&str> {
     let start = s.find('{')?;
     let mut depth = 0i32;
     let mut in_str = false;
@@ -268,16 +344,18 @@ impl AgentController for BotController {
             act.reload = true;
         }
 
-        for slot in 0..2 {
-            if me.ability_cooldowns[slot] <= 0.01 {
-                match me.archetype.abilities[slot] {
-                    AbilityKind::Heal if me.hp < 72.0 => {
-                        act.cast_ability = Some((slot + 1) as u8);
+        if sim.abilities_enabled {
+            for slot in 0..2 {
+                if me.ability_cooldowns[slot] <= 0.01 {
+                    match me.archetype.abilities[slot] {
+                        AbilityKind::Heal if me.hp < 72.0 => {
+                            act.cast_ability = Some((slot + 1) as u8);
+                        }
+                        AbilityKind::Recon if self.rng.next_f32() < 0.018 => {
+                            act.cast_ability = Some((slot + 1) as u8);
+                        }
+                        _ => {}
                     }
-                    AbilityKind::Recon if self.rng.next_f32() < 0.018 => {
-                        act.cast_ability = Some((slot + 1) as u8);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -335,7 +413,7 @@ impl AgentController for BotController {
                 act.move_forward = if dist > 16.0 { 0.5 } else { 0.0 };
             }
 
-            if act.cast_ability.is_none() && dist > 6.0 && dist < 18.0 {
+            if sim.abilities_enabled && act.cast_ability.is_none() && dist > 6.0 && dist < 18.0 {
                 for slot in 0..2 {
                     if me.ability_cooldowns[slot] <= 0.01 {
                         let k = me.archetype.abilities[slot];
@@ -394,6 +472,9 @@ impl AgentController for BotController {
         if sim.map.collides_circle(ahead.x, ahead.z, me.pos.y, 0.45) {
             act.move_right = self.strafe_dir;
             act.yaw_delta = self.strafe_dir * 20.0;
+            if self.stuck_ticks > 6 && me.grounded {
+                act.jump = true;
+            }
         }
 
         if me.weapon.ammo < me.weapon.kind.spec().mag_size / 2 && !me.weapon.is_reloading() {
@@ -859,7 +940,41 @@ impl AgentController for AgyGeminiController {
     }
 }
 
-fn extract_chat_completion_text(raw: &str) -> Result<String, String> {
+pub fn extract_chat_completion_usage(raw: &str) -> CompletionUsage {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return CompletionUsage::default();
+    };
+    let inner = if let Some(body) = val.get("body") {
+        if let Some(s) = body.as_str() {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| body.clone())
+        } else {
+            body.clone()
+        }
+    } else {
+        val
+    };
+    let Some(u) = inner.get("usage") else {
+        return CompletionUsage::default();
+    };
+    let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_tokens = u
+        .get("total_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(prompt_tokens + completion_tokens);
+    let cost_usd = u.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    CompletionUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cost_usd,
+    }
+}
+
+pub fn extract_chat_completion_text(raw: &str) -> Result<String, String> {
     let val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid json response: {}", e))?;
 
     let inner = if let Some(body) = val.get("body") {

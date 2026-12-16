@@ -401,7 +401,9 @@ impl Renderer {
         if obs.alive {
             let cx = w / 2;
             let cy = h / 2;
-            let spread = obs.weapon.current_spread_deg(obs.speed_xz(), obs.crouching);
+            let spread = obs
+                .weapon
+                .current_spread_deg(obs.speed_xz(), obs.crouching, !obs.grounded);
             let gap = (3.0 + spread * 2.2).clamp(3.0, 18.0) as i32;
             let len = 6;
             let xcol = [56, 248, 178];
@@ -454,13 +456,20 @@ impl Renderer {
             fb.draw_text(bx + 12, by + 22, &l2, 1, [240, 244, 248]);
         }
 
-        let bl_w = 136;
-        let bl_h = 40;
+        let bl_w = 176;
+        let bl_h = 46;
         let bl_y = h - bl_h - 8;
-        fb.fill_rect_alpha(8, bl_y, bl_w, bl_h, ink, 0.88);
-        fb.stroke_rect(8, bl_y, bl_w, bl_h, border);
+        fb.fill_rect_alpha(8, bl_y, bl_w, bl_h, ink, 0.90);
+        fb.stroke_rect(8, bl_y, bl_w, bl_h, obs.archetype.primary_rgb);
         fb.fill_rect_alpha(14, bl_y + 6, 8, 8, obs.archetype.primary_rgb, 1.0);
-        fb.draw_text(26, bl_y + 6, obs.archetype.name, 1, [244, 247, 250]);
+        let short_model: String = obs.model_label.chars().take(18).collect();
+        let id_line = format!("{} - {}", obs.archetype.name, short_model.to_ascii_uppercase());
+        fb.draw_text(26, bl_y + 6, &id_line, 1, [244, 247, 250]);
+        let cost_line = format!(
+            "${:.4} {}T",
+            obs.stats.cost_usd, obs.stats.total_tokens
+        );
+        fb.draw_text(14, bl_y + 16, &cost_line, 1, [110, 231, 183]);
 
         let hp_pct = (obs.hp / 100.0).clamp(0.0, 1.0);
         let hp_col = if obs.hp > 50.0 {
@@ -470,34 +479,53 @@ impl Renderer {
         } else {
             [239, 68, 68]
         };
-        fb.draw_text(14, bl_y + 18, &format!("HP {:3}", obs.hp.ceil() as i32), 1, [232, 238, 244]);
-        fb.fill_rect_alpha(54, bl_y + 19, 82, 5, [34, 40, 52], 1.0);
-        fb.fill_rect_alpha(54, bl_y + 19, (82.0 * hp_pct) as i32, 5, hp_col, 1.0);
+        fb.draw_text(14, bl_y + 26, &format!("HP {:3}", obs.hp.ceil() as i32), 1, [232, 238, 244]);
+        fb.fill_rect_alpha(54, bl_y + 27, 120, 5, [34, 40, 52], 1.0);
+        fb.fill_rect_alpha(54, bl_y + 27, (120.0 * hp_pct) as i32, 5, hp_col, 1.0);
 
         let sh_pct = (obs.armor / 50.0).clamp(0.0, 1.0);
-        fb.draw_text(14, bl_y + 28, &format!("AR {:3}", obs.armor.ceil() as i32), 1, [160, 212, 248]);
-        fb.fill_rect_alpha(54, bl_y + 29, 82, 5, [34, 40, 52], 1.0);
-        fb.fill_rect_alpha(54, bl_y + 29, (82.0 * sh_pct) as i32, 5, [56, 189, 248], 1.0);
+        fb.draw_text(14, bl_y + 36, &format!("AR {:3}", obs.armor.ceil() as i32), 1, [160, 212, 248]);
+        fb.fill_rect_alpha(54, bl_y + 37, 120, 5, [34, 40, 52], 1.0);
+        fb.fill_rect_alpha(54, bl_y + 37, (120.0 * sh_pct) as i32, 5, [56, 189, 248], 1.0);
 
-        let ab_total_w = 158;
-        let ab_x = (w - ab_total_w) / 2;
-        let ab_y = h - 34;
-        for slot in 0..2 {
-            let bx = ab_x + (slot as i32) * 82;
-            let kind = obs.archetype.abilities[slot];
-            let cd = obs.ability_cooldowns[slot];
-            let ready = cd <= 0.01;
-            let bcol = if ready { kind.color() } else { border };
-            fb.fill_rect_alpha(bx, ab_y, 76, 26, ink, 0.88);
-            fb.stroke_rect(bx, ab_y, 76, 26, bcol);
-            let label = format!("[{}] {}", slot + 1, kind.name());
-            fb.draw_text(bx + 5, ab_y + 5, &label, 1, if ready { [248, 250, 252] } else { [148, 158, 174] });
-            let status = if ready {
-                "READY".to_string()
+        if sim.abilities_enabled {
+            let ab_total_w = 158;
+            let ab_x = (w - ab_total_w) / 2;
+            let ab_y = h - 34;
+            for slot in 0..2 {
+                let bx = ab_x + (slot as i32) * 82;
+                let kind = obs.archetype.abilities[slot];
+                let cd = obs.ability_cooldowns[slot];
+                let ready = cd <= 0.01;
+                let bcol = if ready { kind.color() } else { border };
+                fb.fill_rect_alpha(bx, ab_y, 76, 26, ink, 0.88);
+                fb.stroke_rect(bx, ab_y, 76, 26, bcol);
+                let label = format!("[{}] {}", slot + 1, kind.name());
+                fb.draw_text(bx + 5, ab_y + 5, &label, 1, if ready { [248, 250, 252] } else { [148, 158, 174] });
+                let status = if ready {
+                    "READY".to_string()
+                } else {
+                    format!("{:.0}S", cd.ceil())
+                };
+                fb.draw_text(bx + 5, ab_y + 15, &status, 1, if ready { kind.color() } else { [180, 120, 120] });
+            }
+        } else {
+            let dm_w = 148;
+            let dm_x = (w - dm_w) / 2;
+            let dm_y = h - 30;
+            fb.fill_rect_alpha(dm_x, dm_y, dm_w, 22, ink, 0.88);
+            fb.stroke_rect(dm_x, dm_y, dm_w, 22, border);
+            let mv_tag = if !obs.grounded {
+                "AIR"
+            } else if obs.crouching {
+                "CROUCH"
+            } else if obs.walking {
+                "WALK"
             } else {
-                format!("{:.0}S", cd.ceil())
+                "RUN"
             };
-            fb.draw_text(bx + 5, ab_y + 15, &status, 1, if ready { kind.color() } else { [180, 120, 120] });
+            let dm_txt = format!("DM GUNPLAY | {}", mv_tag);
+            fb.draw_text(dm_x + 8, dm_y + 7, &dm_txt, 1, [245, 200, 72]);
         }
 
         let br_w = 136;
@@ -688,9 +716,9 @@ fn render_sky_and_floor(
         let left_dir = row_base - right * (half_w * inv_f);
         let step_dir = right * inv_f;
         let sky_t = ((y as f32) / (h as f32)).clamp(0.0, 1.0);
-        let sky_r = (98.0 + 114.0 * sky_t) as u8;
-        let sky_g = (146.0 + 86.0 * sky_t) as u8;
-        let sky_b = (204.0 + 38.0 * sky_t) as u8;
+        let sky_r = (58.0 + 178.0 * sky_t) as u8;
+        let sky_g = (118.0 + 104.0 * sky_t) as u8;
+        let sky_b = (196.0 + 28.0 * sky_t) as u8;
 
         let mut dir = left_dir;
         let row_idx = y * w;
@@ -1032,6 +1060,7 @@ fn render_viewmodel(fb: &mut FrameBuffer, obs: &AgentState, focal: f32) {
         WeaponKind::Vandal => 0.58,
         WeaponKind::Spectre => 0.48,
         WeaponKind::Sheriff => 0.36,
+        WeaponKind::Knife => 0.28,
     };
 
     let base_x = 0.25;

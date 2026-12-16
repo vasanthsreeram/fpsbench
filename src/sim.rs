@@ -27,6 +27,10 @@ pub struct AgentAction {
     pub cast_ability: Option<u8>,
     #[serde(default)]
     pub crouch: bool,
+    #[serde(default)]
+    pub walk: bool,
+    #[serde(default)]
+    pub jump: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,9 @@ pub struct ScoreboardRow {
     pub id: usize,
     pub name: String,
     pub role: String,
+    pub model_label: String,
+    pub model_id: String,
+    pub primary_rgb: [u8; 3],
     pub kills: u32,
     pub deaths: u32,
     pub headshots: u32,
@@ -80,7 +87,19 @@ pub struct ScoreboardRow {
     pub hits: u32,
     pub damage_dealt: f32,
     pub abilities_used: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub avg_latency_ms: u64,
     pub alive: bool,
+    pub grounded: bool,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub hp: f32,
+    pub armor: f32,
+    pub weapon: WeaponKind,
     pub zone: ZoneId,
 }
 
@@ -121,6 +140,7 @@ pub struct Simulation {
     pub time: f32,
     pub duration: f32,
     pub dt: f32,
+    pub abilities_enabled: bool,
     pub rng: Rng,
 }
 
@@ -157,6 +177,7 @@ impl Simulation {
             time: 0.0,
             duration,
             dt: 1.0 / (tick_rate.max(5) as f32),
+            abilities_enabled: false,
             rng,
         }
     }
@@ -261,8 +282,10 @@ impl Simulation {
 
             self.apply_agent_movement(i, &act, dt);
             self.apply_weapon_switch_and_reload(i, &act, dt);
-            if let Some(slot) = act.cast_ability {
-                self.cast_ability(i, slot);
+            if self.abilities_enabled {
+                if let Some(slot) = act.cast_ability {
+                    self.cast_ability(i, slot);
+                }
             }
             if act.shoot {
                 if let Some(kill) = self.try_fire(i) {
@@ -339,7 +362,8 @@ impl Simulation {
         let pitch_delta_rad = act.pitch_delta.clamp(-30.0, 30.0).to_radians();
         a.yaw = wrap_angle(a.yaw + yaw_delta_rad);
         a.pitch = (a.pitch + pitch_delta_rad).clamp(-0.78, 0.78);
-        a.crouching = act.crouch;
+        a.crouching = act.crouch && a.grounded;
+        a.walking = act.walk && !a.crouching && a.grounded;
 
         let fwd = forward_xz_from_yaw(a.yaw);
         let right = right_from_yaw(a.yaw);
@@ -349,15 +373,47 @@ impl Simulation {
             wish = wish * (1.0 / wlen);
         }
 
-        let base_speed = if a.crouching { 2.9 } else { 5.4 };
-        let desired_vel = if a.dash_timer > 0.0 {
-            a.vel
+        let weapon_run = a.weapon.kind.spec().run_speed;
+        let base_speed = if a.crouching {
+            2.65
+        } else if a.walking {
+            3.0
+        } else {
+            weapon_run
+        };
+
+        let horiz_vel = Vec3::new(a.vel.x, 0.0, a.vel.z);
+        let desired_horiz = if a.dash_timer > 0.0 {
+            horiz_vel
         } else {
             wish * base_speed
         };
-        a.vel = a.vel.lerp(desired_vel, (dt * 14.0).clamp(0.0, 1.0));
-        let delta = a.vel * dt;
-        let new_pos = self.map.move_and_slide(a.pos, delta, 0.42);
+        let accel = if a.grounded { 14.0 } else { 2.8 };
+        let next_horiz = horiz_vel.lerp(desired_horiz, (dt * accel).clamp(0.0, 1.0));
+
+        let mut vy = a.vel.y;
+        if act.jump && a.grounded {
+            vy = 6.2;
+            a.grounded = false;
+            a.crouching = false;
+        }
+        if !a.grounded {
+            vy -= 18.5 * dt;
+        }
+
+        a.vel = Vec3::new(next_horiz.x, vy, next_horiz.z);
+        let delta_xz = Vec3::new(a.vel.x * dt, 0.0, a.vel.z * dt);
+        let mut new_pos = self.map.move_and_slide(a.pos, delta_xz, 0.42);
+        new_pos.y += a.vel.y * dt;
+
+        let floor_y = self.map.ground_height_at(new_pos.x, new_pos.z, new_pos.y, 0.42);
+        if new_pos.y <= floor_y {
+            new_pos.y = floor_y;
+            a.vel.y = 0.0;
+            a.grounded = true;
+        } else {
+            a.grounded = false;
+        }
         a.pos = new_pos;
     }
 
@@ -483,8 +539,10 @@ impl Simulation {
                 return None;
             }
             let spec = a.weapon.kind.spec();
-            let spread = a.weapon.current_spread_deg(a.speed_xz(), a.crouching);
-            a.weapon.ammo -= 1;
+            let spread = a.weapon.current_spread_deg(a.speed_xz(), a.crouching, !a.grounded);
+            if a.weapon.kind != WeaponKind::Knife {
+                a.weapon.ammo -= 1;
+            }
             a.weapon.fire_cooldown = spec.fire_interval;
             a.weapon.recoil_heat = (a.weapon.recoil_heat + 1.0).min(5.0);
             a.weapon.recoil_kick_visual = 1.0;
@@ -513,7 +571,7 @@ impl Simulation {
             (self.agents[shooter_id].pitch + spec.recoil_pitch_deg.to_radians() * 0.45)
                 .clamp(-0.78, 0.78);
 
-        let max_range = 85.0;
+        let max_range = if weapon_kind == WeaponKind::Knife { 2.4 } else { 85.0 };
         let wall_t = self.map.raycast_walls(eye, shot_dir, max_range).unwrap_or(max_range);
 
         let mut hit_target: Option<(usize, f32, bool)> = None;
@@ -665,6 +723,8 @@ impl Simulation {
         a.yaw = sp.yaw;
         a.pitch = 0.0;
         a.crouching = false;
+        a.walking = false;
+        a.grounded = true;
         a.hp = 100.0;
         a.armor = 50.0;
         a.alive = true;
@@ -684,6 +744,9 @@ impl Simulation {
                 id: a.id,
                 name: a.archetype.name.to_string(),
                 role: a.archetype.role.to_string(),
+                model_label: a.model_label.clone(),
+                model_id: a.model_id.clone(),
+                primary_rgb: a.archetype.primary_rgb,
                 kills: a.stats.kills,
                 deaths: a.stats.deaths,
                 headshots: a.stats.headshots,
@@ -691,7 +754,19 @@ impl Simulation {
                 hits: a.stats.hits,
                 damage_dealt: a.stats.damage_dealt,
                 abilities_used: a.stats.abilities_used,
+                prompt_tokens: a.stats.prompt_tokens,
+                completion_tokens: a.stats.completion_tokens,
+                total_tokens: a.stats.total_tokens,
+                cost_usd: a.stats.cost_usd,
+                avg_latency_ms: a.stats.avg_latency_ms,
                 alive: a.alive,
+                grounded: a.grounded,
+                pos: [a.pos.x, a.pos.y, a.pos.z],
+                yaw: a.yaw,
+                pitch: a.pitch,
+                hp: a.hp,
+                armor: a.armor,
+                weapon: a.weapon.kind,
                 zone: self.map.zone_at(a.pos),
             })
             .collect();
