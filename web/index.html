@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tactical AI Arena - 3D Replay & Analytics</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/web/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">AI</div>
+        <div>
+          <h1>TACTICAL AI ARENA</h1>
+          <div class="brand-sub" id="match-meta">Loading playable replay...</div>
+        </div>
+      </div>
+
+      <nav class="tab-bar" role="tablist">
+        <button class="btn-tab active" data-tab="replay" id="tab-replay">3D Replay</button>
+        <button class="btn-tab" data-tab="analytics" id="tab-analytics">Analytics</button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="pill pill-info" id="replay-size-pill">STATE REPLAY</div>
+        <select id="replay-select" class="select-input" aria-label="Select Replay"></select>
+      </div>
+    </header>
+
+    <main class="view-replay active" id="view-replay">
+      <div class="stage-wrap">
+        <div class="viewport-card" id="viewport-container">
+          <canvas id="arena-canvas"></canvas>
+          <div class="overlay-labels" id="overlay-labels"></div>
+
+          <div class="hud-top-left">
+            <div class="pill pill-dark" id="cam-badge">DIRECTOR CAM</div>
+            <div class="pill pill-dark mono" id="clock-badge">00:00.0 / 00:45.0</div>
+            <div class="pill pill-slowmo mono" id="slowmo-badge" style="display:none">KILL SLOW-MO 0.25x</div>
+          </div>
+
+          <div class="kill-banner" id="kill-banner"></div>
+
+          <div class="hud-top-right" id="kill-feed"></div>
+
+          <div class="hud-bottom-left" id="active-hud">
+            <img class="hud-portrait" id="hud-portrait" src="/assets/characters/striker.jpg" alt="Operator" />
+            <div class="hud-info">
+              <div class="hud-name-row">
+                <span class="hud-op-name" id="hud-op-name">STRIKER</span>
+                <span class="pill pill-role" id="hud-op-role">ASSAULT</span>
+                <span class="pill pill-model" id="hud-op-model">AI</span>
+              </div>
+              <div class="hud-decision-row">
+                <span class="decision-pill" id="hud-decision">HOLD</span>
+                <div class="speed-box">
+                  <span class="speed-label">DECISION SPEED</span>
+                  <span class="speed-val mono" id="hud-speed">0.00 ms</span>
+                </div>
+              </div>
+              <div class="hud-vitals-row">
+                <div class="vital-bar-wrap">
+                  <div class="vital-bar-fill" id="hud-hp-bar"></div>
+                  <span class="vital-text mono" id="hud-hp-text">100 HP</span>
+                </div>
+                <div class="weapon-pill mono" id="hud-weapon">RIFLE · 25</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-minimap-wrap">
+            <canvas id="minimap-canvas" width="160" height="160"></canvas>
+          </div>
+        </div>
+
+        <aside class="side-rail">
+          <div class="rail-header">
+            <h2>OPERATORS</h2>
+            <span class="rail-hint">Click or press 1-5</span>
+          </div>
+          <div class="operator-list" id="operator-list"></div>
+        </aside>
+      </div>
+
+      <footer class="transport-bar">
+        <div class="transport-controls">
+          <button class="btn-primary" id="btn-play">PLAY</button>
+          <div class="btn-group">
+            <button class="btn-chip" data-speed="0.25">0.25x</button>
+            <button class="btn-chip" data-speed="0.5">0.5x</button>
+            <button class="btn-chip active" data-speed="1">1x</button>
+            <button class="btn-chip" data-speed="2">2x</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn-chip active" data-cam="director">Director</button>
+            <button class="btn-chip" data-cam="pov">POV</button>
+            <button class="btn-chip" data-cam="orbit">Orbit 3D</button>
+            <button class="btn-chip" data-cam="topdown">Top-Down</button>
+          </div>
+          <button class="btn-chip active" id="btn-slowmo">Kill Slow-Mo</button>
+        </div>
+
+        <div class="scrubber-wrap">
+          <div class="timeline-markers" id="timeline-markers"></div>
+          <input type="range" id="timeline-slider" min="0" max="1000" value="0" step="1" />
+        </div>
+      </footer>
+    </main>
+
+    <main class="view-analytics" id="view-analytics">
+      <section class="kpi-grid" id="kpi-grid"></section>
+
+      <section class="analytics-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>OPERATOR PERFORMANCE & DECISION SPEED</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="scoreboard-table">
+              <thead>
+                <tr>
+                  <th>Operator</th>
+                  <th>Model</th>
+                  <th>K / D</th>
+                  <th>K/D</th>
+                  <th>HS%</th>
+                  <th>Acc%</th>
+                  <th>Dmg</th>
+                  <th>Mean Speed</th>
+                  <th>P95 Speed</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>DECISION BREAKDOWN</h2>
+          </div>
+          <div class="intent-bars" id="intent-bars"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>KILL & COMBAT EVENT LOG</h2>
+          <span class="rail-hint">Click any event to jump to it in 3D Replay</span>
+        </div>
+        <div class="table-wrap event-log-wrap">
+          <table class="data-table" id="events-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Killer</th>
+                <th>Weapon</th>
+                <th>Victim</th>
+                <th>Zone</th>
+                <th>Decision Speed</th>
+                <th>Jump</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>

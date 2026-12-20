@@ -483,7 +483,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RUN="$(basename "$HERE")"
 HOST="${{VAL_ARENA_ENCODE_HOST:-hcserver}}"
-RDIR="val-arena-renders/$RUN"
+RDIR="fpsbench-renders/$RUN"
 ssh "$HOST" "mkdir -p $RDIR"
 rsync -a "$HERE/broadcast.mjpeg" "$HOST:$RDIR/"
 ssh "$HOST" "export PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH; cd $RDIR && ffmpeg -y -loglevel error -f mjpeg -framerate {fps} -i broadcast.mjpeg -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r {fps} -movflags +faststart broadcast_1080p{fps}.mp4 && i=1 && for t in {picks}; do ffmpeg -y -loglevel error -ss \$t -i broadcast_1080p{fps}.mp4 -frames:v 1 keyframe_\$i.png; i=\$((i+1)); done && ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of compact broadcast_1080p{fps}.mp4"

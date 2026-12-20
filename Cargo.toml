@@ -1,5 +1,5 @@
 [package]
-name = "val-arena"
+name = "fpsbench"
 version = "0.1.0"
 edition = "2021"
 

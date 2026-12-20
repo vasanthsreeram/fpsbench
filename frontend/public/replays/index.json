@@ -1,0 +1,26 @@
+[
+  {
+    "name": "GPT-6-Luna vs 4 Bots (30s)",
+    "url": "/replays/gpt6-luna-30s-v2.json",
+    "size_kb": 859,
+    "duration": 30.0,
+    "kills": 11,
+    "agents": 5
+  },
+  {
+    "name": "Equal Vandal 5-Agent DM (45s)",
+    "url": "/replays/vandal-5v-45s.json",
+    "size_kb": 1564,
+    "duration": 45.0,
+    "kills": 27,
+    "agents": 5
+  },
+  {
+    "name": "System-1 Heuristic 5-Agent (45s)",
+    "url": "/replays/static-s1-5v-45s.json",
+    "size_kb": 1564,
+    "duration": 45.0,
+    "kills": 22,
+    "agents": 5
+  }
+]

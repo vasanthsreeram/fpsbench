@@ -1,5 +1,15 @@
 /target/
 /runs/
+/web-dist/
+/.worktrees/
+/frontend/node_modules/
+keyholder.app.json
+.env
+.env.*
 *.mp4
-*.mov
+*.mjpeg
+*.log
 .DS_Store
+
+__pycache__/
+*.pyc

@@ -3,15 +3,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use val_arena::controller::{
-    AgentController, AgyGeminiController, BotController, ObservationFrame, VisionHttpController,
+use fpsbench::controller::{
+    AgentController, AgyGeminiController, BotController, BotDifficulty, ObservationFrame,
+    VisionHttpController,
 };
-use val_arena::decision::{DecisionTelemetry, ModelAgent};
-use val_arena::math::Vec3;
-use val_arena::recorder::{BroadcastRecorder, DecisionLog, MatchRecorder, MatchSummary, SpectatorHub};
-use val_arena::render::{BroadcastLayout, FrameBuffer, Renderer};
-use val_arena::sim::{AgentAction, KillEvent, Simulation};
-use val_arena::two_brain::{
+use fpsbench::decision::{DecisionTelemetry, ModelAgent};
+use fpsbench::math::Vec3;
+use fpsbench::recorder::{BroadcastRecorder, DecisionLog, MatchRecorder, MatchSummary, SpectatorHub};
+use fpsbench::render::{BroadcastLayout, FrameBuffer, Renderer};
+use fpsbench::replay::ReplayRecorder;
+use fpsbench::sim::{AgentAction, DifficultyPreset, KillEvent, Simulation};
+use fpsbench::two_brain::{
     S1HarnessConfig, S2Backend, S2Settings, TwoBrainController, TwoBrainView,
 };
 
@@ -37,12 +39,18 @@ struct Config {
     pace: Option<f32>,
     kh_item: String,
     endpoint: String,
+    vision_endpoints: Vec<String>,
+    vision_models: Vec<String>,
+    async_vision: bool,
     vision_interval: u64,
     stream_port: Option<u16>,
     no_record: bool,
     bench_frames: u32,
     probe_steps: u32,
     broadcast: bool,
+    replay: bool,
+    weapon: Option<String>,
+    preset: DifficultyPreset,
 }
 
 impl Default for Config {
@@ -69,21 +77,27 @@ impl Default for Config {
             pace: None,
             kh_item: "a6e30252-5309-4f1b-9ee3-b4f3009ec29d".to_string(),
             endpoint: "https://openrouter.ai/api/v1/chat/completions".to_string(),
+            vision_endpoints: Vec::new(),
+            vision_models: Vec::new(),
+            async_vision: false,
             vision_interval: 10,
             stream_port: None,
             no_record: false,
             bench_frames: 200,
             probe_steps: 6,
             broadcast: false,
+            replay: false,
+            weapon: None,
+            preset: DifficultyPreset::Standard,
         }
     }
 }
 
 fn print_help() {
-    println!("val-arena - Lightweight Rust Valorant-style 5-POV Deathmatch AI Arena");
+    println!("fpsbench - Lightweight Rust Valorant-style 5-POV Deathmatch AI Arena");
     println!();
     println!("USAGE:");
-    println!("  val-arena [match|bench|probe-vision] [OPTIONS]");
+    println!("  fpsbench [match|bench|probe-vision] [OPTIONS]");
     println!();
     println!("OPTIONS:");
     println!("  --duration <secs>        Match duration in seconds (default: 300)");
@@ -110,6 +124,8 @@ fn print_help() {
     println!("  --stream-port <port>     Enable live HTTP 5-POV spectator server on localhost");
     println!("  --no-record              Disable disk frame recording");
     println!("  --broadcast              Record a 1920x1080 60fps featured+grid broadcast (sim runs at 60Hz)");
+    println!("  --weapon <name>          Force equal weapon for all agents");
+    println!("  --preset <mode>          Difficulty preset: standard | accessible (default: standard)");
     println!("  --frames <n>             Frames per agent in bench mode (default: 200)");
     println!("  --steps <n>              Closed-loop steps in probe-vision mode (default: 6)");
 }
@@ -227,6 +243,26 @@ fn parse_args() -> Result<Config, String> {
                 cfg.endpoint = next_val(i)?;
                 i += 2;
             }
+            "--vision-endpoints" => {
+                cfg.vision_endpoints = next_val(i)?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
+            "--vision-models" => {
+                cfg.vision_models = next_val(i)?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
+            "--async-vision" => {
+                cfg.async_vision = true;
+                i += 1;
+            }
             "--vision-interval" => {
                 cfg.vision_interval = next_val(i)?
                     .parse()
@@ -240,6 +276,23 @@ fn parse_args() -> Result<Config, String> {
             "--broadcast" => {
                 cfg.broadcast = true;
                 i += 1;
+            }
+            "--replay" => {
+                cfg.replay = true;
+                i += 1;
+            }
+            "--weapon" => {
+                cfg.weapon = Some(next_val(i)?);
+                i += 2;
+            }
+            "--preset" => {
+                let val = next_val(i)?;
+                cfg.preset = match val.to_ascii_lowercase().as_str() {
+                    "accessible" | "easy" => DifficultyPreset::Accessible,
+                    "standard" | "normal" => DifficultyPreset::Standard,
+                    _ => return Err(format!("invalid --preset: {}", val)),
+                };
+                i += 2;
             }
             "--no-record" => {
                 cfg.no_record = true;
@@ -261,6 +314,11 @@ fn parse_args() -> Result<Config, String> {
         cfg.tick_rate = 60;
         cfg.record_fps = 0;
     }
+    if cfg.replay {
+        cfg.tick_rate = 30;
+        cfg.record_fps = 0;
+        cfg.no_record = true;
+    }
     Ok(cfg)
 }
 
@@ -270,23 +328,44 @@ fn build_controllers(cfg: &Config, num_agents: usize) -> Vec<Box<dyn AgentContro
     let mut ctrls: Vec<Box<dyn AgentController>> = Vec::with_capacity(num_agents);
 
     for i in 0..num_agents {
+        let agent_endpoint = cfg
+            .vision_endpoints
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| cfg.endpoint.clone());
+        let agent_model = cfg
+            .vision_models
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| cfg.model.clone());
+        let accessible = cfg.preset == DifficultyPreset::Accessible;
         let make_vision_kh = || -> Box<dyn AgentController> {
-            Box::new(VisionHttpController::new(
-                cfg.endpoint.clone(),
-                cfg.model.clone(),
-                Some(cfg.kh_item.clone()),
-                cfg.vision_interval,
-                Some(trace_path.clone()),
-            ))
+            Box::new(
+                VisionHttpController::new(
+                    agent_endpoint.clone(),
+                    agent_model.clone(),
+                    Some(cfg.kh_item.clone()),
+                    cfg.vision_interval,
+                    Some(trace_path.clone()),
+                )
+                .with_context_frames(cfg.memory_frames.max(1))
+                .with_async_mode(cfg.async_vision)
+                .with_accessible_mode(accessible),
+            )
         };
         let make_vision_http = || -> Box<dyn AgentController> {
-            Box::new(VisionHttpController::new(
-                cfg.endpoint.clone(),
-                cfg.model.clone(),
-                None,
-                cfg.vision_interval,
-                Some(trace_path.clone()),
-            ))
+            Box::new(
+                VisionHttpController::new(
+                    agent_endpoint.clone(),
+                    agent_model.clone(),
+                    None,
+                    cfg.vision_interval,
+                    Some(trace_path.clone()),
+                )
+                .with_context_frames(cfg.memory_frames.max(1))
+                .with_async_mode(cfg.async_vision)
+                .with_accessible_mode(accessible),
+            )
         };
         let make_agy = || -> Box<dyn AgentController> {
             Box::new(AgyGeminiController::new(
@@ -297,10 +376,18 @@ fn build_controllers(cfg: &Config, num_agents: usize) -> Vec<Box<dyn AgentContro
             ))
         };
         let make_bot = |idx: usize| -> Box<dyn AgentController> {
-            Box::new(BotController::new(
-                cfg.seed.wrapping_add((idx as u64 + 1) * 7919),
-                (idx * 4) % 20,
-            ))
+            let diff = if accessible {
+                BotDifficulty::Accessible
+            } else {
+                BotDifficulty::Standard
+            };
+            Box::new(
+                BotController::new(
+                    cfg.seed.wrapping_add((idx as u64 + 1) * 7919),
+                    (idx * 4) % 20,
+                )
+                .with_difficulty(diff),
+            )
         };
         let make_static_s1 = |idx: usize| -> Box<dyn AgentController> {
             Box::new(TwoBrainController::new(
@@ -453,7 +540,13 @@ fn sync_model_stats(sim: &mut Simulation, agents: &[ModelAgent]) {
 fn run_match(cfg: &Config) -> Result<(), String> {
     fs::create_dir_all(&cfg.out_dir).map_err(|e| e.to_string())?;
     let mut sim = Simulation::new(cfg.num_agents, cfg.duration, cfg.tick_rate, cfg.seed);
+    sim.set_preset(cfg.preset);
     sim.abilities_enabled = cfg.abilities_enabled;
+    if let Some(ref w) = cfg.weapon {
+        let kind = fpsbench::weapon::WeaponKind::from_str_loose(w)
+            .ok_or_else(|| format!("unknown --weapon: {}", w))?;
+        sim.set_forced_weapon(kind);
+    }
     let renderer = Renderer::new(&sim.map);
     let n = sim.agents.len();
     let mut agents: Vec<ModelAgent> = build_controllers(cfg, n)
@@ -514,6 +607,12 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     let mut fbs: Vec<FrameBuffer> = (0..n).map(|_| FrameBuffer::new(pov_w, pov_h)).collect();
     let mut jpegs: Vec<Vec<u8>> = vec![Vec::new(); n];
     let mut telemetry: Vec<Option<DecisionTelemetry>> = vec![None; n];
+    let mut replay_rec = if cfg.replay {
+        let model_names: Vec<String> = agents.iter().map(|a| a.model.clone()).collect();
+        Some(ReplayRecorder::new(&sim, &model_names, cfg.tick_rate, cfg.seed))
+    } else {
+        None
+    };
 
     let record_stride = if cfg.record_fps == 0 {
         u64::MAX
@@ -590,6 +689,13 @@ fn run_match(cfg: &Config) -> Result<(), String> {
         let tick_log = sim.step(&actions);
         sync_model_stats(&mut sim, &agents);
 
+        if let Some(ref mut rr) = replay_rec {
+            rr.record_tick(&sim, &telemetry, &tick_log.new_kills);
+            if sim.tick == 1 || sim.tick % 15 == 0 {
+                let _ = rr.write(&sim, &cfg.out_dir.join("replay.json"));
+            }
+        }
+
         if let Some(b) = broadcast.as_mut() {
             b.director.update(&sim, &tick_log.new_kills);
         }
@@ -656,6 +762,11 @@ fn run_match(cfg: &Config) -> Result<(), String> {
     }
 
     hub.mark_finished();
+    if let Some(rr) = replay_rec {
+        let replay_path = cfg.out_dir.join("replay.json");
+        rr.write(&sim, &replay_path).map_err(|e| e.to_string())?;
+        println!("Saved playable replay to {}", replay_path.display());
+    }
     if let Some(log) = decision_log.as_mut() {
         log.flush();
     }
@@ -708,7 +819,7 @@ fn run_match(cfg: &Config) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    println!("=== VAL-ARENA MATCH COMPLETE ===");
+    println!("=== FPSBENCH MATCH COMPLETE ===");
     println!(
         "Simulated {:.1}s ({} ticks) in {:.3}s wall | {:.1} POV FPS ({:.1} full 5-POV FPS) | {}x{}",
         summary.simulated_secs,
@@ -810,7 +921,7 @@ fn run_bench(cfg: &Config) -> Result<(), String> {
     }
     let jpeg_secs = start_jpeg.elapsed().as_secs_f64().max(1e-6);
 
-    println!("=== VAL-ARENA RENDER BENCHMARK ({}x{}) ===", cfg.width, cfg.height);
+    println!("=== FPSBENCH RENDER BENCHMARK ({}x{}) ===", cfg.width, cfg.height);
     println!(
         "Render 5 POVs x {} ticks ({} POV frames) in {:.3}s => {:.1} single-POV FPS | {:.1} simultaneous 5-POV FPS",
         cfg.bench_frames,
@@ -863,7 +974,7 @@ fn run_probe_vision(cfg: &Config) -> Result<(), String> {
     );
 
     println!(
-        "=== VAL-ARENA LIVE VISION PROBE (model={} steps={} {}x{}) ===",
+        "=== FPSBENCH LIVE VISION PROBE (model={} steps={} {}x{}) ===",
         cfg.model, cfg.probe_steps, cfg.width, cfg.height
     );
 

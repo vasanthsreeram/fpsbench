@@ -1649,7 +1649,7 @@ fn call_s2_http(
                 "-H",
                 "Content-Type: application/json",
                 "--purpose",
-                "val-arena two-brain system2 strategy update",
+                "fpsbench two-brain system2 strategy update",
                 "-d",
                 &body_str,
             ])

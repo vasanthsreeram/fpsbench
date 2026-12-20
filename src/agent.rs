@@ -83,7 +83,7 @@ pub const ARCHETYPES: [AgentArchetype; 5] = [
         visor_rgb: [255, 235, 110],
         silhouette: SilhouetteKind::Pauldrons,
         abilities: [AbilityKind::Flash, AbilityKind::Heal],
-        default_weapon: WeaponKind::Phantom,
+        default_weapon: WeaponKind::Vandal,
     },
     AgentArchetype {
         name: "ECHO",
@@ -93,7 +93,7 @@ pub const ARCHETYPES: [AgentArchetype; 5] = [
         visor_rgb: [110, 248, 255],
         silhouette: SilhouetteKind::Antenna,
         abilities: [AbilityKind::Recon, AbilityKind::Dash],
-        default_weapon: WeaponKind::Operator,
+        default_weapon: WeaponKind::Vandal,
     },
     AgentArchetype {
         name: "VEIL",
@@ -103,7 +103,7 @@ pub const ARCHETYPES: [AgentArchetype; 5] = [
         visor_rgb: [255, 120, 220],
         silhouette: SilhouetteKind::Hood,
         abilities: [AbilityKind::Smoke, AbilityKind::Flash],
-        default_weapon: WeaponKind::Spectre,
+        default_weapon: WeaponKind::Vandal,
     },
     AgentArchetype {
         name: "AEGIS",
@@ -113,7 +113,7 @@ pub const ARCHETYPES: [AgentArchetype; 5] = [
         visor_rgb: [200, 255, 145],
         silhouette: SilhouetteKind::Halo,
         abilities: [AbilityKind::Heal, AbilityKind::Recon],
-        default_weapon: WeaponKind::Sheriff,
+        default_weapon: WeaponKind::Vandal,
     },
 ];
 

@@ -129,6 +129,13 @@ pub struct AgentSnapshot {
     pub headshots: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DifficultyPreset {
+    #[default]
+    Standard,
+    Accessible,
+}
+
 pub struct Simulation {
     pub map: HavenMap,
     pub agents: Vec<AgentState>,
@@ -141,6 +148,8 @@ pub struct Simulation {
     pub duration: f32,
     pub dt: f32,
     pub abilities_enabled: bool,
+    pub forced_weapon: Option<WeaponKind>,
+    pub preset: DifficultyPreset,
     pub rng: Rng,
 }
 
@@ -178,7 +187,20 @@ impl Simulation {
             duration,
             dt: 1.0 / (tick_rate.max(5) as f32),
             abilities_enabled: false,
+            forced_weapon: None,
+            preset: DifficultyPreset::Standard,
             rng,
+        }
+    }
+
+    pub fn set_preset(&mut self, preset: DifficultyPreset) {
+        self.preset = preset;
+    }
+
+    pub fn set_forced_weapon(&mut self, kind: WeaponKind) {
+        self.forced_weapon = Some(kind);
+        for a in &mut self.agents {
+            a.weapon = WeaponState::new(kind);
         }
     }
 
@@ -362,6 +384,9 @@ impl Simulation {
         let pitch_delta_rad = act.pitch_delta.clamp(-30.0, 30.0).to_radians();
         a.yaw = wrap_angle(a.yaw + yaw_delta_rad);
         a.pitch = (a.pitch + pitch_delta_rad).clamp(-0.78, 0.78);
+        if self.preset == DifficultyPreset::Accessible && act.pitch_delta.abs() < 0.01 {
+            a.pitch *= (1.0 - dt * 2.5).max(0.0);
+        }
         a.crouching = act.crouch && a.grounded;
         a.walking = act.walk && !a.crouching && a.grounded;
 
@@ -419,11 +444,13 @@ impl Simulation {
 
     fn apply_weapon_switch_and_reload(&mut self, i: usize, act: &AgentAction, dt: f32) {
         let a = &mut self.agents[i];
-        if let Some(ref wname) = act.switch_weapon {
-            if let Some(kind) = WeaponKind::from_str_loose(wname) {
-                if kind != a.weapon.kind {
-                    a.weapon = WeaponState::new(kind);
-                    a.weapon.fire_cooldown = 0.25;
+        if self.forced_weapon.is_none() {
+            if let Some(ref wname) = act.switch_weapon {
+                if let Some(kind) = WeaponKind::from_str_loose(wname) {
+                    if kind != a.weapon.kind {
+                        a.weapon = WeaponState::new(kind);
+                        a.weapon.fire_cooldown = 0.25;
+                    }
                 }
             }
         }
@@ -562,18 +589,47 @@ impl Simulation {
 
         let _ = (speed, crouching);
         let spec = weapon_kind.spec();
-        let spread_rad = spread_deg.to_radians();
+        let accessible = self.preset == DifficultyPreset::Accessible;
+        let effective_spread = if accessible { spread_deg * 0.45 } else { spread_deg };
+        let spread_rad = effective_spread.to_radians();
         let jitter_yaw = self.rng.range_f32(-spread_rad, spread_rad);
         let jitter_pitch = self.rng.range_f32(-spread_rad, spread_rad);
-        let shot_dir = forward_from_angles(yaw + jitter_yaw, pitch + jitter_pitch);
+        let mut shot_dir = forward_from_angles(yaw + jitter_yaw, pitch + jitter_pitch);
 
+        if accessible {
+            let base_dir = forward_from_angles(yaw, pitch);
+            let mut best_dot = 12.0f32.to_radians().cos();
+            let mut best_dir: Option<Vec3> = None;
+            for j in 0..self.agents.len() {
+                if j == shooter_id || !self.agents[j].alive {
+                    continue;
+                }
+                if !self.can_see(shooter_id, j) {
+                    continue;
+                }
+                let head = self.agents[j].head_center();
+                let upper_body = Vec3::new(head.x, head.y - 0.30, head.z);
+                let to_target = (upper_body - eye).normalized();
+                let dot = base_dir.dot(to_target);
+                if dot > best_dot {
+                    best_dot = dot;
+                    best_dir = Some(to_target);
+                }
+            }
+            if let Some(assist_dir) = best_dir {
+                shot_dir = shot_dir.lerp(assist_dir, 0.90).normalized();
+            }
+        }
+
+        let recoil_mult = if accessible { 0.20 } else { 0.45 };
         self.agents[shooter_id].pitch =
-            (self.agents[shooter_id].pitch + spec.recoil_pitch_deg.to_radians() * 0.45)
+            (self.agents[shooter_id].pitch + spec.recoil_pitch_deg.to_radians() * recoil_mult)
                 .clamp(-0.78, 0.78);
 
         let max_range = if weapon_kind == WeaponKind::Knife { 2.4 } else { 85.0 };
         let wall_t = self.map.raycast_walls(eye, shot_dir, max_range).unwrap_or(max_range);
 
+        let hitbox_scale = if accessible { 1.25 } else { 1.0 };
         let mut hit_target: Option<(usize, f32, bool)> = None;
         for j in 0..self.agents.len() {
             if j == shooter_id || !self.agents[j].alive {
@@ -584,10 +640,15 @@ impl Simulation {
                 eye,
                 shot_dir,
                 self.agents[j].head_center(),
-                self.agents[j].head_radius(),
+                self.agents[j].head_radius() * hitbox_scale,
                 limit,
             );
-            let (bmin, bmax) = self.agents[j].body_bounds();
+            let (mut bmin, mut bmax) = self.agents[j].body_bounds();
+            if accessible {
+                let pad = 0.08;
+                bmin = Vec3::new(bmin.x - pad, bmin.y, bmin.z - pad);
+                bmax = Vec3::new(bmax.x + pad, bmax.y + pad, bmax.z + pad);
+            }
             let body_hit = ray_aabb(eye, shot_dir, bmin, bmax, limit);
 
             match (head_hit, body_hit) {

@@ -2,17 +2,17 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
-use val_arena::controller::{parse_action_from_text, AgentController, BotController};
-use val_arena::map::{HavenMap, ZoneId};
-use val_arena::math::Vec3;
-use val_arena::recorder::SpectatorHub;
-use val_arena::render::{FrameBuffer, Renderer};
-use val_arena::sim::{AgentAction, Simulation};
-use val_arena::two_brain::{
+use fpsbench::controller::{parse_action_from_text, AgentController, BotController};
+use fpsbench::map::{HavenMap, ZoneId};
+use fpsbench::math::Vec3;
+use fpsbench::recorder::SpectatorHub;
+use fpsbench::render::{FrameBuffer, Renderer};
+use fpsbench::sim::{AgentAction, Simulation};
+use fpsbench::two_brain::{
     parse_and_apply_s2_patch, PeekStyle, S1HarnessConfig, S2Backend, S2Settings, TacticalContext,
     TwoBrainController,
 };
-use val_arena::weapon::WeaponKind;
+use fpsbench::weapon::WeaponKind;
 
 #[test]
 fn haven_map_zones_and_spawns_valid() {
@@ -41,7 +41,7 @@ fn headshot_and_body_hitbox_damage() {
     sim.agents[0].yaw = 0.0;
     sim.agents[0].pitch = 0.0;
     sim.agents[0].spawn_shield_timer = 0.0;
-    sim.agents[0].weapon = val_arena::weapon::WeaponState::new(WeaponKind::Vandal);
+    sim.agents[0].weapon = fpsbench::weapon::WeaponState::new(WeaponKind::Vandal);
 
     sim.agents[1].pos = Vec3::new(5.0, 0.0, 24.0);
     sim.agents[1].yaw = std::f32::consts::PI;
@@ -324,4 +324,31 @@ fn deathmatch_disables_abilities_and_supports_jumping_and_speeds() {
     }
     assert!(sim.agents[0].grounded);
     assert!(WeaponKind::Knife.spec().run_speed > WeaponKind::Vandal.spec().run_speed);
+}
+
+#[test]
+fn accessible_preset_aim_assist_and_discrete_actions() {
+    let act = parse_action_from_text(r#"{"move":"forward","aim":"slight_left","shoot":true}"#)
+        .expect("parse accessible json");
+    assert_eq!(act.move_forward, 1.0);
+    assert_eq!(act.yaw_delta, -7.0);
+    assert!(act.shoot);
+
+    let mut sim = Simulation::new(2, 60.0, 20, 99);
+    sim.set_preset(fpsbench::sim::DifficultyPreset::Accessible);
+    sim.agents[0].pos = Vec3::new(5.0, 0.0, 18.0);
+    sim.agents[0].spawn_shield_timer = 0.0;
+    sim.agents[1].pos = Vec3::new(5.0, 0.0, 24.0);
+    sim.agents[1].spawn_shield_timer = 0.0;
+    sim.agents[0].yaw = 6.0f32.to_radians();
+    sim.agents[0].pitch = 0.0;
+
+    let mut fire = AgentAction::default();
+    fire.shoot = true;
+    let _ = sim.step(&[fire, AgentAction::default()]);
+    assert!(sim.agents[0].stats.hits >= 1, "accessible aim assist should land slightly off-axis shot");
+
+    let hud = fpsbench::controller::build_accessible_hud_prompt(&sim, 0);
+    assert!(hud.contains("enemy_visible=true"));
+    assert!(hud.contains("HUD:"));
 }
