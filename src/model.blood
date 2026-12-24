@@ -1,0 +1,277 @@
+namespace fpsbench
+
+/// One question to a model behind an OpenAI-style address.
+pub struct Ask {
+    pub agent: u64
+    pub endpoint: str
+    /// The Keyholder entry whose key goes with the question. Without one it goes out with no key.
+    pub kh_item: Option<str>
+    pub purpose: str
+    pub timeout_secs: u64
+    pub body: str
+    /// A test's answer, given after a delay without asking anyone.
+    pub canned: Option<str> = .None
+    pub delay_ms: u64 = 0
+}
+
+pub struct Answer { pub agent: u64, pub reply: Result<str, str>, pub latency_ms: u64 }
+
+pub fn Ask.send(q: Ask) -> Answer needs { std.sys.Process, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    let reply = if q.canned is .Some(text) {
+        std.sys.Clock.sleep(std.time.millis(q.delay_ms.to_i64()))
+        Result<str, str>.Ok(text.clone())
+    } else { q.over_http() }
+    Answer { agent: q.agent, reply, latency_ms: (std.perf.now_ns() - started) / 1000000 }
+}
+
+priv fn Ask.over_http(q: Ask) -> Result<str, str> needs { std.sys.Process } {
+    let via_kh = q.kh_item.is_some()
+    let cmd = std.sys.command(if via_kh { "/usr/local/bin/kh" } else { "curl" })
+    if q.kh_item is .Some(item) {
+        cmd.args = ["http", item.clone(), q.endpoint.clone(), "-X", "POST", "-H", "Content-Type: application/json", "--purpose", q.purpose.clone(), "-d", q.body.clone()]
+    } else {
+        cmd.args = ["-sS", "--max-time", "${q.timeout_secs}", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-", q.endpoint.clone()]
+    }
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // A program that stops early closes its input. Its exit status says why.
+        if !via_kh { let _ = try std.sys.PipeChild.write_all(mut child, q.body) }
+        let out = std.sys.PipeChild.close(move child)?
+        if out.status is .Code(code) && code == 0 { return .Ok(out.stdout.clone()) }
+        if via_kh { return .Err("kh http ${exit_text(out.status)}: ${out.stdout} ${out.stderr}") }
+        .Err(out.stderr.clone())
+    } catch { e => .Err("failed to run ${if via_kh { "kh" } else { "curl" }}: $e") }
+}
+
+pub fn exit_text(s: std.sys.Exit) -> str {
+    match s { .Code(code) => "exit $code", .Signal(number) => "signal $number", .Unknown => "exit unknown" }
+}
+
+/// The body of a chat request. Each picture is a data address.
+pub fn chat_body(model: str, system: str, text: str, pictures: [str], temperature: str, max_tokens: u64) -> str {
+    let user = quoted(text)
+    if !pictures.is_empty() || system.is_empty() {
+        let parts: Vec<str> = ["{\"text\":$user,\"type\":\"text\"}"]
+        for p in pictures { parts.push("{\"image_url\":{\"url\":${quoted(p)}},\"type\":\"image_url\"}") }
+        user = "[${std.text.join(parts, ",")}]"
+    }
+    let first = if system.is_empty() { "" } else { "{\"content\":${quoted(system)},\"role\":\"system\"}," }
+    "{\"max_tokens\":$max_tokens,\"messages\":[$first{\"content\":$user,\"role\":\"user\"}],\"model\":${quoted(model)},\"reasoning\":{\"enabled\":false},\"temperature\":$temperature}"
+}
+
+pub fn picture_url(jpeg: [u8]) -> str { "data:image/jpeg;base64,${std.enc.base64_str(jpeg, .Standard)}" }
+
+@derive(Copy)
+pub struct Usage { pub prompt: u64 = 0, pub completion: u64 = 0, pub total: u64 = 0, pub cost: f64 = 0.0 }
+
+/// The answer itself. Keyholder wraps it in a `body` field, as text or as an object.
+priv fn unwrap_body(v: std.json.Value) -> std.json.Value {
+    let .Some(body) = v.get_view("body") else { return v.clone() }
+    if body.as_str() is .Some(text) { return std.json.Value.parse(text) ?? body.to_owned() }
+    body.to_owned()
+}
+
+priv fn whole_at(v: std.json.Value, key: str) -> Option<u64> { if v.get_view(key) is .Some(x) { x.as_u64() } else { .None } }
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+pub fn read_usage(raw: str) -> Usage {
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return Usage {} }
+    let inner = unwrap_body(v)
+    let .Some(u) = inner.get_view("usage") else { return Usage {} }
+    let prompt = whole_at(u, "prompt_tokens") ?? 0
+    let completion = whole_at(u, "completion_tokens") ?? 0
+    let cost: f64 = if u.get_view("cost") is .Some(c) { c.as_f64() ?? 0.0 } else { 0.0 }
+    Usage { prompt, completion, total: whole_at(u, "total_tokens") ?? prompt + completion, cost }
+}
+
+/// The text a model answered, or what went wrong.
+pub fn read_reply(raw: str) -> Result<str, str> {
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return .Err("invalid json response") }
+    if v.get_view("body").is_none() && v.get_view("ok") is .Some(ok) && ok.as_bool() == .Some(false) {
+        return .Err(text_at(v, "error") ?? "keyholder error")
+    }
+    let inner = unwrap_body(v)
+    if inner.get_view("error") is .Some(e) { return .Err("api error: ${e.encode()}") }
+    if inner.get_view("choices") is .Some(all) && all.at_view(0) is .Some(first) && first.get_view("message") is .Some(msg) {
+        if text_at(msg, "content") is .Some(s) && !s.trim().is_empty() { return .Ok(s.clone()) }
+        if msg.get_view("content") is .Some(parts) && parts.is_array() {
+            let joined = ""
+            for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && text_at(p, "text") is .Some(t) { joined.push(t) } }
+            if !joined.trim().is_empty() { return .Ok(joined) }
+        }
+        if text_at(msg, "reasoning") is .Some(s) && !s.trim().is_empty() { return .Ok(s.clone()) }
+    }
+    .Err("no completion content in response")
+}
+
+/// The first whole `{...}` in a text.
+pub fn first_object(s: str) -> Option<str> {
+    let start = s.find("{") catch { _ => return .None }
+    let depth: u64 = 0
+    let in_text = false
+    let escaped = false
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if in_text {
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { in_text = false }
+        } else if c == '"' { in_text = true } else if c == '{' { depth += 1 } else if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(s[start..i + 1].clone()) }
+        }
+    }
+    .None
+}
+
+/// Reads the object in a reply, with or without a code fence around it.
+pub fn reply_object(raw: str) -> Result<std.json.Value, str> {
+    let .Some(text) = first_object(raw) else { return .Err("no json object found") }
+    try { .Ok(std.json.Value.parse(text)?) } catch { _ => .Err("invalid json object") }
+}
+
+priv fn either(v: std.json.Value, a: str, b: str) -> Option<view std.json.Value> from { v } {
+    if v.get_view(a).is_some() { v.get_view(a) } else { v.get_view(b) }
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+/// A number a model wrote, as a number or as text.
+pub fn json_number(v: std.json.Value) -> Option<f32> {
+    let n: Option<f64> = v.as_f64()
+    if v.as_str() is .Some(s) { n = (try std.num.parse_f64(s.trim())).ok() }
+    if n is .Some(x) && x.to_f32().is_finite() { .Some(x.to_f32()) } else { .None }
+}
+
+priv fn json_yes(v: std.json.Value) -> bool {
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_i64() is .Some(n) { return n != 0 }
+    if v.as_str() is .Some(s) { return lower(s) is "true" | "1" | "yes" }
+    false
+}
+
+priv fn json_axis(v: std.json.Value, plus: str, minus: str) -> f32 {
+    if json_number(v) is .Some(x) { return x }
+    if v.as_bool() is .Some(b) { return if b { 1.0 } else { 0.0 } }
+    if v.as_str() is .Some(s) {
+        if lower(s) == plus { return 1.0 }
+        if lower(s) == minus { return -1.0 }
+    }
+    0.0
+}
+
+/// Turns a model's reply into an action. Models spell things in many ways, so this accepts most.
+pub fn read_action(raw: str) -> Result<AgentAction, str> {
+    let v = match move reply_object(raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let act = AgentAction {}
+    if either(v, "move_forward", "forward") is .Some(x) { act.move_forward = json_axis(x, "w", "s").clamp(-1.0, 1.0) }
+    if either(v, "move_right", "strafe") is .Some(x) { act.move_right = json_axis(x, "d", "a").clamp(-1.0, 1.0) }
+    if text_at(v, "move") is .Some(s) { read_move(lower(s), mut act) }
+    if either(v, "aim", "turn") is .Some(x) {
+        act.yaw_delta = if x.as_str() is .Some(s) {
+            match lower(s) {
+                "far_left" | "hard_left" => -32.0,
+                "mid_left" | "left" | "turn_left" => -18.0,
+                "slight_left" | "small_left" => -7.0,
+                "slight_right" | "small_right" => 7.0,
+                "mid_right" | "right" | "turn_right" => 18.0,
+                "far_right" | "hard_right" => 32.0,
+                _ => (json_number(x) ?? 0.0).clamp(-45.0, 45.0),
+            }
+        } else { (json_number(x) ?? 0.0).clamp(-45.0, 45.0) }
+    }
+    if v.get_view("pitch") is .Some(x) {
+        act.pitch_delta = if x.as_str() is .Some(s) {
+            match lower(s) {
+                "up" => 10.0,
+                "slight_up" => 4.0,
+                "slight_down" => -4.0,
+                "down" => -10.0,
+                _ => (json_number(x) ?? 0.0).clamp(-25.0, 25.0),
+            }
+        } else { (json_number(x) ?? 0.0).clamp(-25.0, 25.0) }
+    }
+    if text_at(v, "action") is .Some(s) {
+        match lower(s) {
+            "shoot" | "fire" => act.shoot = true,
+            "turn_left" | "left" => act.yaw_delta = -18.0,
+            "turn_right" | "right" => act.yaw_delta = 18.0,
+            "forward" | "move_forward" => act.move_forward = 1.0,
+            "back" | "move_back" => act.move_forward = -1.0,
+            "reload" => act.reload = true,
+            _ => {},
+        }
+    }
+    if either(v, "yaw_delta", "turn_yaw") is .Some(x) { act.yaw_delta = (json_number(x) ?? 0.0).clamp(-45.0, 45.0) }
+    if either(v, "pitch_delta", "turn_pitch") is .Some(x) { act.pitch_delta = (json_number(x) ?? 0.0).clamp(-25.0, 25.0) }
+    if either(v, "shoot", "fire") is .Some(x) { act.shoot = json_yes(x) }
+    if v.get_view("reload") is .Some(x) { act.reload = json_yes(x) }
+    if v.get_view("crouch") is .Some(x) { act.crouch = json_yes(x) }
+    if v.get_view("walk") is .Some(x) { act.walk = json_yes(x) }
+    if v.get_view("jump") is .Some(x) { act.jump = json_yes(x) }
+    if v.get_view("switch_weapon") is .Some(x) {
+        let name = if x.as_str() is .Some(s) { s.clone() } else if x.as_u64() is .Some(n) { "$n" } else { "" }
+        if WeaponKind.parse(name).is_some() { act.switch_weapon = .Some(name) }
+    }
+    if either(v, "cast_ability", "ability") is .Some(x) {
+        let slot = if x.as_u64() is .Some(n) { "$n" } else if x.as_str() is .Some(s) { lower(s) } else { "" }
+        if slot is "1" | "q" { act.cast_ability = .Some(1) }
+        if slot is "2" | "e" { act.cast_ability = .Some(2) }
+    }
+    .Ok(act)
+}
+
+priv fn read_move(s: str, mut act: AgentAction) {
+    match s {
+        "forward" | "fwd" | "up" => act.move_forward = 1.0,
+        "back" | "backward" | "down" => act.move_forward = -1.0,
+        "left" | "strafe_left" => {
+            act.move_forward = 0.25
+            act.move_right = -1.0
+        },
+        "right" | "strafe_right" => {
+            act.move_forward = 0.25
+            act.move_right = 1.0
+        },
+        "stop" | "hold" | "none" => {
+            act.move_forward = 0.0
+            act.move_right = 0.0
+        },
+        _ => {
+            // Keys, such as "wd".
+            if s.contains("w") { act.move_forward = 1.0 }
+            if s.contains("s") { act.move_forward = -1.0 }
+            if s.contains("d") { act.move_right = 1.0 }
+            if s.contains("a") { act.move_right = -1.0 }
+        },
+    }
+}
+
+/// The first `max` characters.
+pub fn cut(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            if n == max { return s[..i].clone() }
+            n += 1
+        }
+    }
+    s.clone()
+}
+
+/// A short name for the scoreboard.
+pub fn pretty_model(id: str) -> str {
+    let low = std.text.ascii_lower_str(id)
+    if low == "bot" { return "Tactical Bot" }
+    if low == "static-s1" { return "Static S1" }
+    let known: [(str, str); 9] = [
+        ("nemotron-3.5-super", "Nemotron 3.5 Super"), ("nemotron-3.5-lightning", "Nemotron 3.5 Lightning"), ("nemotron-3-ultra", "Nemotron 3 Ultra"),
+        ("nemotron-3-nano", "Nemotron 3 Nano"), ("gemma-4-31b", "Gemma 4 31B"), ("gemma-4-26b", "Gemma 4 26B"), ("glm-5.3", "GLM 5.3"),
+        ("deepseek", "DeepSeek"), ("deepseek", "DeepSeek")
+    ]
+    for k in known { if low.contains(k.0) { return k.1.clone() } }
+    let parts = id.split("/")
+    let tail = parts[parts.len() - 1].clone()
+    while tail.ends_with(":free") { tail = tail[..tail.len() - 5].clone() }
+    tail
+}

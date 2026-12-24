@@ -1,0 +1,181 @@
+namespace fpsbench
+
+@derive(Copy, Eq)
+pub enum ZoneId { ASite, ALong, AShort, ALink, BSite, Mid, CLink, Garage, CSite, CLong, DefenderSpawn, AttackerSpawn }
+
+/// The name on screen.
+pub fn ZoneId.name(z: ZoneId) -> str {
+    match z {
+        .ASite => "A SITE", .ALong => "A LONG", .AShort => "A SHORT", .ALink => "A LINK", .BSite => "B SITE",
+        .Mid => "MID", .CLink => "C LINK", .Garage => "GARAGE", .CSite => "C SITE", .CLong => "C LONG",
+        .DefenderSpawn => "DEF SPAWN", .AttackerSpawn => "ATK SPAWN",
+    }
+}
+
+/// The name in logs and in model prompts.
+pub fn ZoneId.id(z: ZoneId) -> str {
+    match z {
+        .ASite => "ASite", .ALong => "ALong", .AShort => "AShort", .ALink => "ALink", .BSite => "BSite",
+        .Mid => "Mid", .CLink => "CLink", .Garage => "Garage", .CSite => "CSite", .CLong => "CLong",
+        .DefenderSpawn => "DefenderSpawn", .AttackerSpawn => "AttackerSpawn",
+    }
+}
+
+/// The neutral name the replay viewer shows.
+pub fn ZoneId.generic_name(z: ZoneId) -> str {
+    match z {
+        .ASite => "SECTOR A", .ALong => "A CORRIDOR", .AShort => "A SHORT", .ALink => "A LINK", .BSite => "SECTOR B",
+        .Mid => "CENTER", .CLink => "C LINK", .Garage => "BAY", .CSite => "SECTOR C", .CLong => "C CORRIDOR",
+        .DefenderSpawn => "NORTH SPAWN", .AttackerSpawn => "SOUTH SPAWN",
+    }
+}
+
+@inline
+pub fn ZoneId.color(z: ZoneId) -> [u8; 3] {
+    match z {
+        .ASite | .ALong | .AShort => [216, 118, 68],
+        .ALink => [186, 134, 96],
+        .BSite => [78, 138, 196],
+        .Mid => [204, 170, 92],
+        .CLink => [92, 152, 146],
+        .Garage => [166, 114, 72],
+        .CSite | .CLong => [72, 166, 122],
+        .DefenderSpawn => [118, 132, 154],
+        .AttackerSpawn => [156, 126, 108],
+    }
+}
+
+/// Reads a zone name in any spelling: letter case, spaces and punctuation don't count.
+pub fn ZoneId.parse(s: str) -> Option<ZoneId> {
+    let norm = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { norm.push_byte(c) }
+    }
+    match (norm.to_str() ?? "") {
+        "asite" | "a" => .Some(.ASite),
+        "along" => .Some(.ALong),
+        "ashort" => .Some(.AShort),
+        "alink" => .Some(.ALink),
+        "bsite" | "b" => .Some(.BSite),
+        "mid" | "middle" => .Some(.Mid),
+        "clink" => .Some(.CLink),
+        "garage" => .Some(.Garage),
+        "csite" | "c" => .Some(.CSite),
+        "clong" => .Some(.CLong),
+        "defenderspawn" | "defspawn" => .Some(.DefenderSpawn),
+        "attackerspawn" | "atkspawn" => .Some(.AttackerSpawn),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MaterialKind { Wall, Crate, Radianite, AccentTrim, Platform }
+
+pub fn MaterialKind.name(m: MaterialKind) -> str {
+    match m { .Wall => "wall", .Crate => "crate", .Radianite => "energy_crate", .AccentTrim => "trim", .Platform => "platform" }
+}
+
+@derive(Copy)
+pub struct WorldBox { pub min: Vec3, pub max: Vec3, pub color: [u8; 3], pub material: MaterialKind, pub solid: bool }
+
+@derive(Copy)
+pub struct SpawnPoint { pub pos: Vec3, pub yaw: f32, pub zone: ZoneId }
+
+pub struct Waypoint { pub pos: Vec3, pub zone: ZoneId, pub neighbors: Vec<u64> }
+
+pub struct HavenMap {
+    pub name: str = "TACTICAL ARENA"
+    pub width: f32
+    pub depth: f32
+    pub boxes: Vec<WorldBox>
+    pub spawns: Vec<SpawnPoint>
+    pub waypoints: Vec<Waypoint>
+}
+
+pub fn HavenMap.build() -> HavenMap {
+    HavenMap { width: 60.0, depth: 52.0, boxes: map_boxes(), spawns: map_spawns(), waypoints: map_waypoints() }
+}
+
+priv fn add_wall(mut b: Vec<WorldBox>, x0: f32, z0: f32, x1: f32, z1: f32, h: f32, color: [u8; 3]) {
+    b.push(WorldBox { min: vec3(x0, 0.0, z0), max: vec3(x1, h, z1), color, material: .Wall, solid: true })
+}
+
+priv fn add_trim(mut b: Vec<WorldBox>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, color: [u8; 3]) {
+    b.push(WorldBox { min: vec3(x0, y0, z0), max: vec3(x1, y1, z1), color, material: .AccentTrim, solid: false })
+}
+
+priv fn add_crate(mut b: Vec<WorldBox>, x0: f32, z0: f32, x1: f32, z1: f32, h: f32, radianite: bool) {
+    let color: [u8; 3] = if radianite { [56, 154, 134] } else { [162, 128, 86] }
+    let material = if radianite { MaterialKind.Radianite } else { MaterialKind.Crate }
+    b.push(WorldBox { min: vec3(x0, 0.0, z0), max: vec3(x1, h, z1), color, material, solid: true })
+}
+
+pub fn zone_at(x: f32, z: f32) -> ZoneId {
+    if z < 8.5 { return .DefenderSpawn }
+    if z > 39.0 { return .AttackerSpawn }
+    if x < 19.5 {
+        if z < 23.0 { .ASite } else if x < 10.0 { .ALong } else { .AShort }
+    } else if x < 22.0 && z < 22.0 { .ALink } else if x < 39.0 {
+        if z < 23.5 { .BSite } else { .Mid }
+    } else if x < 41.5 && z < 21.0 { .CLink } else if z < 22.0 { .CSite } else if x < 50.0 { .Garage } else { .CLong }
+}
+
+/// How far a ray gets before it hits something solid.
+pub fn HavenMap.raycast(m: HavenMap, origin: Vec3, dir: Vec3, max_t: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    let limit = max_t
+    for b in m.boxes {
+        if !b.solid { continue }
+        if ray_aabb(origin, dir, b.min, b.max, limit) is .Some(t) {
+            limit = t
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+pub fn HavenMap.has_line_of_sight(m: HavenMap, a: Vec3, b: Vec3) -> bool {
+    let diff = b.sub(a)
+    let dist = diff.length()
+    if dist < 0.0001 { return true }
+    m.raycast(a, diff.scale(1.0 / dist), dist - 0.05).is_none()
+}
+
+pub fn HavenMap.collides(m: HavenMap, x: f32, z: f32, y: f32, radius: f32) -> bool {
+    if x - radius < 0.0 || x + radius > m.width || z - radius < 0.0 || z + radius > m.depth { return true }
+    for b in m.boxes {
+        if !b.solid || b.max.y <= y + 0.05 || b.min.y >= y + 1.75 { continue }
+        let dx = x - x.clamp(b.min.x, b.max.x)
+        let dz = z - z.clamp(b.min.z, b.max.z)
+        if dx * dx + dz * dz < radius * radius { return true }
+    }
+    false
+}
+
+pub fn HavenMap.move_and_slide(m: HavenMap, pos: Vec3, delta: Vec3, radius: f32) -> Vec3 {
+    let cur = pos
+    let try_x = cur.x + delta.x
+    if !m.collides(try_x, cur.z, cur.y, radius) { cur.x = try_x } else if !m.collides(try_x, cur.z, cur.y + 0.72, radius) && cur.y < 0.7 {
+        cur.x = try_x
+        cur.y = cur.y.max(0.65)
+    }
+    let try_z = cur.z + delta.z
+    if !m.collides(cur.x, try_z, cur.y, radius) { cur.z = try_z } else if !m.collides(cur.x, try_z, cur.y + 0.72, radius) && cur.y < 0.7 {
+        cur.z = try_z
+        cur.y = cur.y.max(0.65)
+    }
+    cur
+}
+
+pub fn HavenMap.ground_height(m: HavenMap, x: f32, z: f32, y: f32, radius: f32) -> f32 {
+    if y >= 0.55 && m.on_platform(x, z, radius) { 0.65 } else { 0.0 }
+}
+
+priv fn HavenMap.on_platform(m: HavenMap, x: f32, z: f32, radius: f32) -> bool {
+    for b in m.boxes {
+        if b.material != .Platform { continue }
+        if x + radius > b.min.x && x - radius < b.max.x && z + radius > b.min.z && z - radius < b.max.z { return true }
+    }
+    false
+}

@@ -1,0 +1,141 @@
+namespace fpsbench
+
+/// What the live page shows. The match writes it, and the web workers read it.
+pub struct Live {
+    priv pictures: Vec<Vec<u8>>
+    priv state: str = "{}"
+    priv map: str
+    priv finished: bool = false
+}
+
+const WEB_WORKERS: u64 = 16
+
+pub fn Live.new(sim: Simulation) -> Live {
+    let boxes: Vec<str> = ["{\"min\":${json_vec(b.min)},\"max\":${json_vec(b.max)},\"color\":${json_rgb(b.color)},\"solid\":${b.solid}}" for b in sim.map.boxes]
+    let pictures: Vec<Vec<u8>> = []
+    for _ in sim.agents { pictures.push([]) }
+    Live { pictures, map: "{\"width\":${num(sim.map.width)},\"depth\":${num(sim.map.depth)},\"boxes\":[${std.text.join(boxes, ",")}]}" }
+}
+
+/// The scoreboard, the latest kills and every two-brain agent.
+pub fn live_state(sim: Simulation, fps: f64, brains: Vec<str>) -> str {
+    let rows: Vec<str> = [score_row(sim, id) for id in sim.ranking()]
+    let kills: Vec<str> = []
+    for i in 0..std.num.min(sim.killfeed.len(), 6) { kills.push(json_kill(sim.killfeed[sim.killfeed.len() - 1 - i])) }
+    "{\"tick\":${sim.tick},\"time\":${num(sim.time)},\"remaining\":${num(sim.remaining())},\"fps\":${num64(fps)},\"abilities_enabled\":${sim.abilities_enabled},\"scoreboard\":[${std.text.join(rows, ",")}],\"killfeed\":[${std.text.join(kills, ",")}],\"two_brain\":[${std.text.join(brains, ",")}]}"
+}
+
+pub fn Live.publish(mut l: Live, state: str, pictures: [Vec<u8>]) {
+    l.state = state.clone()
+    for i in 0..pictures.len() { l.pictures[i] = pictures[i].clone() }
+}
+
+pub fn Live.finish(mut l: Live) { l.finished = true }
+
+/// Takes the first listener's connections for as long as the program runs.
+pub fn accept_all(listeners: Vec<std.os.Fd>, clients: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        match move (try std.sys.Net.accept(listeners[0])) {
+            .Ok(fd) => match move clients.send(move fd) {
+                .Ok(_) => {},
+                .Err(back) => {
+                    match move back { .Full { item } => std.sys.Net.close_quiet(move item), .Closed { item } => std.sys.Net.close_quiet(move item) }
+                    return
+                },
+            },
+            // Such as too many open files. It passes when other connections close.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+pub fn serve_clients(clients: std.sync.Channel<std.os.Fd>, live: std.sync.Mutex<Live>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    while true {
+        let fd = clients.recv() catch { _ => return }
+        // A client that goes away ends only its own connection.
+        let _ = try answer(fd, live)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// The path a client asks for, without its query. `.None` if it says nothing for two seconds.
+priv fn read_path(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = std.bytes.Bytes.new()
+    let until = std.perf.now_ns() + 2000000000
+    while !rx.view_of().any({ c => c == '\n' }) {
+        if rx.len() > 8192 || std.perf.now_ns() > until { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            std.sys.IoError { kind, .. } if kind is std.sys.IoKind.WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            _ => ?,
+        }
+        if n == 0 { return .None }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    let words = std.text.from_utf8_lossy(rx).split(" ")
+    if words.len() < 2 { return .Some("/") }
+    .Some(words[1].split("?")[0].clone())
+}
+
+priv fn send_page(fd: std.os.Fd, kind: str, cache: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nCache-Control: $cache\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(fd, body)?
+}
+
+priv fn send_missing(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn send_file(fd: std.os.Fd, path: str, kind: str, cache: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.read(path)) is .Ok(data) { send_page(fd, kind, cache, data)? } else { send_missing(fd)? }
+}
+
+priv fn picture(live: std.sync.Mutex<Live>, id: u64) -> Vec<u8> { live.with { mut l => l.pictures.get_cloned(id) ?? [] } }
+
+/// The number in a path such as `/pov/3.jpg`, or 99, which no agent has.
+priv fn agent_in(path: str, before: str) -> u64 { std.num.parse_u64(path.replace(before, "").replace(".jpg", "")) ?? 99 }
+
+priv fn answer(fd: std.os.Fd, live: std.sync.Mutex<Live>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = read_path(fd)? else { return }
+    let json = "application/json"
+    if path == "/" { return send_file(fd, "web/spectator.html", "text/html; charset=utf-8", "no-store")? }
+    if path == "/api/state" || path == "/api/map" {
+        let map = path == "/api/map"
+        let body = live.with { mut l => if map { l.map.clone() } else { l.state.clone() } }
+        send_page(fd, json, "no-store", body)?
+        return
+    }
+    if path == "/api/leaderboard" {
+        let board = std.sys.Fs.read_text("runs/leaderboard.json") ?? "{}"
+        return send_page(fd, json, "no-store", board)?
+    }
+    if path.starts_with("/assets/") && !path.contains("..") {
+        return send_file(fd, path[1..].clone(), if path.ends_with(".png") { "image/png" } else { "image/jpeg" }, "max-age=300")?
+    }
+    if path.starts_with("/pov/") {
+        let jpeg = picture(live, agent_in(path, "/pov/"))
+        if jpeg.is_empty() { send_missing(fd)? } else { send_page(fd, "image/jpeg", "no-store", jpeg)? }
+        return
+    }
+    if path.starts_with("/stream/") { return stream(fd, live, agent_in(path, "/stream/"))? }
+    send_missing(fd)?
+}
+
+/// Sends an agent's view as a moving picture until the match ends.
+priv fn stream(fd: std.os.Fd, live: std.sync.Mutex<Live>, id: u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?
+    while true {
+        let jpeg = picture(live, id)
+        let finished = live.with { mut l => l.finished }
+        if !jpeg.is_empty() {
+            std.sys.Net.send(fd, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.len()}\r\n\r\n")?
+            std.sys.Net.send(fd, jpeg)?
+            std.sys.Net.send(fd, "\r\n")?
+        }
+        if finished { return }
+        std.sys.Clock.sleep(std.time.millis(80))
+    }
+}

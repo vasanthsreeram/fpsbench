@@ -1,0 +1,235 @@
+namespace fpsbench
+
+/// Where a plan points an agent.
+@derive(Copy, Eq)
+pub enum Track { Enemy, LastSeen, Route, ScanLeft, ScanRight, Hold }
+
+@derive(Copy, Eq)
+pub enum MoveMode { Advance, StrafeLeft, StrafeRight, Back, Hold }
+
+/// A plan that a model gives once and `Steering` follows every tick until the next one.
+@derive(Copy, Eq)
+pub struct Plan { pub track: Track, pub move_mode: MoveMode, pub engage: bool, pub reload: bool }
+
+pub fn Track.id(t: Track) -> str {
+    match t { .Enemy => "enemy", .LastSeen => "last_seen", .Route => "route", .ScanLeft => "scan_left", .ScanRight => "scan_right", .Hold => "hold" }
+}
+
+pub fn MoveMode.id(m: MoveMode) -> str {
+    match m { .Advance => "advance", .StrafeLeft => "strafe_left", .StrafeRight => "strafe_right", .Back => "back", .Hold => "hold" }
+}
+
+pub fn Plan.label(p: Plan) -> str { "${p.track.id()}/${p.move_mode.id()}/${if p.engage { "engage" } else { "hold_fire" }}" }
+pub fn Plan.json(p: Plan) -> str { "{\"track\":\"${p.track.id()}\",\"move_mode\":\"${p.move_mode.id()}\",\"engage\":${p.engage},\"reload\":${p.reload}}" }
+
+priv fn truthy(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    if x.as_bool() is .Some(b) { return b }
+    if x.as_str() is .Some(s) { return std.text.ascii_lower_str(s) is "true" | "yes" | "1" }
+    (x.as_f64() ?? 0.0) >= 0.5
+}
+
+/// Reads a plan from a reply. `.None` when the reply names nothing to track.
+pub fn Plan.parse(raw: str) -> Option<Plan> {
+    let first = raw.find("{") catch { _ => return .None }
+    let end = raw.len()
+    while end > first && raw.byte(end - 1) != '}' { end -= 1 }
+    if end == first { return .None }
+    let v = try { std.json.Value.parse(raw[first..end])? } catch { _ => return .None }
+    let track: Track = match lower(text_at(v, "track") ?? "") {
+        "enemy" | "visible_enemy" | "lock" => .Enemy,
+        "last_seen" | "last_known" | "chase" => .LastSeen,
+        "route" | "hunt" | "minimap" | "patrol" => .Route,
+        "scan_left" => .ScanLeft,
+        "scan_right" | "scan" => .ScanRight,
+        "hold" | "none" => .Hold,
+        _ => return .None,
+    }
+    let move_mode: MoveMode = match lower(text_at(v, "move") ?? "") {
+        "strafe_left" | "left" => .StrafeLeft,
+        "strafe_right" | "right" => .StrafeRight,
+        "back" | "retreat" => .Back,
+        "hold" | "stop" => .Hold,
+        _ => .Advance,
+    }
+    .Some(Plan { track, move_mode, engage: truthy(v, "engage"), reload: truthy(v, "reload") })
+}
+
+/// A place, and when it was seen.
+@derive(Copy)
+pub struct Sighting { pub pos: Vec3, pub time: f32 }
+
+/// Turns a plan into an action each tick.
+pub struct Steering {
+    pub plan: Option<Plan> = .None
+    priv hop: Option<u64> = .None
+    priv patrol_goal: u64 = 0
+    priv last_pos: Option<Vec3> = .None
+    priv stuck_ticks: u32 = 0
+    priv strafe_dir: f32 = 1.0
+    priv strafe_timer: f32 = 0.8
+}
+
+const TURN_RATE: f32 = 360.0
+const FIRE_CONE: f32 = 4.0
+
+pub fn Steering.set(mut s: Steering, plan: Plan) {
+    if !(s.plan is .Some(old) && old.track == plan.track) { s.hop = .None }
+    s.plan = .Some(plan)
+}
+
+pub fn nearest_waypoint(map: HavenMap, p: Vec3) -> u64 {
+    let best: u64 = 0
+    for i in 1..map.waypoints.len() { if p.dist_xz(map.waypoints[i].pos) < p.dist_xz(map.waypoints[best].pos) { best = i } }
+    best
+}
+
+/// The first step on a shortest way between two waypoints.
+priv fn next_hop(map: HavenMap, start: u64, goal: u64) -> u64 {
+    if start == goal { return goal }
+    let none = map.waypoints.len()
+    let prev: Vec<u64> = [none for _ in 0..none]
+    prev[start] = start
+    let queue: Vec<u64> = [start]
+    let at: u64 = 0
+    while at < queue.len() && prev[goal] == none {
+        let here = queue[at]
+        at += 1
+        for n in map.waypoints[here].neighbors {
+            if prev[n] == none {
+                prev[n] = here
+                queue.push(n)
+            }
+        }
+    }
+    if prev[goal] == none { return goal }
+    let cur = goal
+    while prev[cur] != start { cur = prev[cur] }
+    cur
+}
+
+/// Turns towards a point, and answers how many degrees off the aim still is.
+priv fn turn_to(sim: Simulation, me: AgentState, target: Vec3, mut act: AgentAction) -> f32 needs { Libm } {
+    let (dyaw, dpitch) = aim_error(me, target)
+    let cap = TURN_RATE * sim.dt
+    act.yaw_delta = dyaw.clamp(-cap, cap)
+    act.pitch_delta = dpitch.clamp(-cap * 0.6, cap * 0.6)
+    dyaw.abs().max(dpitch.abs())
+}
+
+priv fn Steering.stuck_for(s: Steering, sim: Simulation) -> f32 { s.stuck_ticks.to_f32() * sim.dt }
+
+priv fn Steering.way_to(mut s: Steering, sim: Simulation, me: AgentState, goal: Vec3) -> Vec3 {
+    let wps: view Vec<Waypoint> = sim.map.waypoints
+    let goal_wp = nearest_waypoint(sim.map, goal)
+    let here = nearest_waypoint(sim.map, me.pos)
+    let stuck = s.stuck_for(sim) > 0.8
+    let fresh = if s.hop is .Some(h) { me.pos.dist_xz(wps[h].pos) < 2.0 || stuck } else { true }
+    if fresh {
+        if stuck {
+            s.stuck_ticks = 0
+            s.strafe_dir = -s.strafe_dir
+        }
+        s.hop = .Some(if me.pos.dist_xz(wps[here].pos) > 2.5 { here } else { next_hop(sim.map, here, goal_wp) })
+    }
+    if me.pos.dist_xz(goal) < 6.0 || here == goal_wp { return goal }
+    let p = wps[s.hop ?? goal_wp].pos
+    vec3(p.x, me.eye().y, p.z)
+}
+
+/// The closest living enemy on the minimap.
+priv fn minimap_enemy(sim: Simulation, id: u64) -> Option<Vec3> {
+    let best: Option<Vec3> = .None
+    let best_dist = std.f32.INFINITY
+    for o in sim.agents {
+        if o.id == id || !o.alive || !sim.is_revealed(id, o.id) { continue }
+        let d = sim.agents[id].pos.dist(o.pos)
+        if d < best_dist {
+            best_dist = d
+            best = .Some(o.pos)
+        }
+    }
+    best
+}
+
+pub fn Steering.step(mut s: Steering, sim: Simulation, id: u64, seen_at: Option<Sighting>) -> AgentAction needs { Libm } {
+    let act = AgentAction {}
+    let .Some(plan) = s.plan else { return act }
+    let me: view AgentState = sim.agents[id]
+    if !me.alive {
+        s.last_pos = .None
+        s.hop = .None
+        return act
+    }
+    if s.last_pos is .Some(p) { if p.dist_xz(me.pos) < 0.02 { s.stuck_ticks += 1 } else { s.stuck_ticks = 0 } }
+    s.last_pos = .Some(me.pos)
+    s.strafe_timer -= sim.dt
+    if s.strafe_timer <= 0.0 {
+        s.strafe_dir = -s.strafe_dir
+        s.strafe_timer = 0.9
+    }
+
+    // Falls back from an enemy that's gone to where it was, and from there to the normal route.
+    let enemy = sim.nearest_visible(id)
+    let track = plan.track
+    if track == .Enemy && enemy.is_none() { track = if seen_at is .Some(p) && sim.time - p.time < 6.0 { .LastSeen } else { .Route } }
+    if track == .LastSeen && !(seen_at is .Some(p) && sim.time - p.time < 10.0 && me.pos.dist_xz(p.pos) > 1.5) { track = .Route }
+
+    let aim_off: f32 = 180.0
+    let goal: Option<Vec3> = .None
+    match track {
+        .Enemy => if enemy is .Some(t) { aim_off = turn_to(sim, me, sim.agents[t].head(), mut act) },
+        .LastSeen => if seen_at is .Some(p) { goal = .Some(p.pos) },
+        .Route => {
+            goal = minimap_enemy(sim, id)
+            if goal.is_none() {
+                let n = sim.map.waypoints.len()
+                if me.pos.dist_xz(sim.map.waypoints[s.patrol_goal].pos) < 3.0 { s.patrol_goal = (s.patrol_goal * 7 + 5 + id) % n }
+                goal = .Some(sim.map.waypoints[s.patrol_goal].pos)
+            }
+        },
+        .ScanLeft | .ScanRight => {
+            act.yaw_delta = (if track == .ScanLeft { -180.0 } else { 180.0 }) * sim.dt
+            act.pitch_delta = (-to_degrees(me.pitch)).clamp(-5.0, 5.0)
+        },
+        .Hold => {},
+    }
+    let walk_to: Option<Vec3> = .None
+    if goal is .Some(g) {
+        let p = s.way_to(sim, me, g)
+        let _ = turn_to(sim, me, vec3(p.x, me.eye().y, p.z), mut act)
+        walk_to = .Some(p)
+    }
+
+    let fwd = forward_xz_from_yaw(me.yaw)
+    match plan.move_mode {
+        .Advance => {
+            act.move_forward = 1.0
+            if track == .Enemy {
+                act.move_forward = 0.3
+                act.move_right = s.strafe_dir * 0.6
+            }
+            if walk_to is .Some(p) {
+                let to = p.sub(me.pos)
+                let ahead = to.x * fwd.x + to.z * fwd.z
+                let aside = to.x * fwd.z + to.z * -fwd.x
+                let n = (ahead * ahead + aside * aside).sqrt().max(0.0001)
+                act.move_forward = ahead / n
+                act.move_right = aside / n
+            }
+        },
+        .StrafeLeft => act.move_right = -1.0,
+        .StrafeRight => act.move_right = 1.0,
+        .Back => act.move_forward = -1.0,
+        .Hold => {},
+    }
+    let ahead = me.pos.add(fwd.scale(1.1))
+    if act.move_forward > 0.3 && sim.map.collides(ahead.x, ahead.z, me.pos.y, 0.45) {
+        act.move_right = s.strafe_dir
+        if s.stuck_for(sim) > 0.3 && me.grounded { act.jump = true }
+    }
+    let loading = me.weapon.is_reloading()
+    act.shoot = plan.engage && track == .Enemy && aim_off < FIRE_CONE && !loading && me.weapon.ammo > 0
+    act.reload = !loading && (plan.reload && enemy.is_none() || me.weapon.ammo == 0)
+    act
+}

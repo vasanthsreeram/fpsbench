@@ -6,6 +6,9 @@ export default defineConfig({
   base: '/',
   build: {
     outDir: '../web-dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    // The small portraits go into the script itself: `web/server.py` only serves `assets/index-*`.
+    assetsInlineLimit: 20000,
+    chunkSizeWarningLimit: 900
   }
 });

@@ -1,0 +1,137 @@
+namespace fpsbench
+
+/// The built-in opponent: walks between waypoints, turns to what it sees and shoots.
+pub struct Bot {
+    priv rng: Rng
+    priv target_wp: u64
+    priv strafe_dir: f32 = 1.0
+    priv strafe_timer: f32 = 1.2
+    priv stuck_ticks: u32 = 0
+    priv last_x: f32 = 0.0
+    priv last_z: f32 = 0.0
+    priv head_bias: f32
+    priv easy: bool
+}
+
+pub fn Bot.new(seed: u64, start_wp: u64, easy: bool = false) -> Bot {
+    let rng = Rng.new(seed)
+    let bias = rng.range(0.55, 0.85)
+    Bot { rng, target_wp: start_wp, head_bias: if easy { 0.2 } else { bias }, easy }
+}
+
+/// Degrees to turn right and up to face a point, before any limit.
+pub fn aim_error(me: AgentState, at: Vec3) -> (f32, f32) needs { Libm } {
+    let to = at.sub(me.eye())
+    let horiz = (to.x * to.x + to.z * to.z).sqrt().max(0.0001)
+    let yaw = Libm.atan2(to.x, to.z)
+    let pitch = Libm.atan(to.y / horiz)
+    (to_degrees(wrap_angle(yaw - me.yaw)), to_degrees(pitch - me.pitch))
+}
+
+pub fn Bot.decide(mut b: Bot, sim: Simulation, id: u64) -> AgentAction needs { Libm } {
+    let act = AgentAction {}
+    let me: view AgentState = sim.agents[id]
+    if !me.alive { return act }
+    let dt = sim.dt
+    let tick_scale = (dt * 20.0).min(1.0)
+    b.strafe_timer -= dt
+    if b.strafe_timer <= 0.0 {
+        b.strafe_dir = if b.rng.unit() < 0.5 { -1.0 } else { 1.0 }
+        b.strafe_timer = b.rng.range(0.45, 1.35)
+    }
+    let dx = me.pos.x - b.last_x
+    let dz = me.pos.z - b.last_z
+    if dx * dx + dz * dz < 0.002 { b.stuck_ticks += 1 } else { b.stuck_ticks = 0 }
+    b.last_x = me.pos.x
+    b.last_z = me.pos.z
+
+    if me.weapon.ammo <= 2 && !me.weapon.is_reloading() { act.reload = true }
+    if sim.abilities_enabled {
+        for slot in 0..2u64 {
+            if me.ability_cooldowns[slot] > 0.01 { continue }
+            let kind = me.look.abilities[slot]
+            if kind == .Heal && me.hp < 72.0 { act.cast_ability = .Some((slot + 1).to_u8()) }
+            if kind == .Recon && b.rng.unit() < 0.018 * tick_scale { act.cast_ability = .Some((slot + 1).to_u8()) }
+        }
+    }
+    if sim.nearest_visible(id) is .Some(tid) {
+        b.fight(sim, id, tid, tick_scale, mut act)
+        return act
+    }
+    b.roam(sim, id, tick_scale, mut act)
+    act
+}
+
+priv fn Bot.fight(mut b: Bot, sim: Simulation, id: u64, tid: u64, tick_scale: f32, mut act: AgentAction) needs { Libm } {
+    let me: view AgentState = sim.agents[id]
+    let tgt: view AgentState = sim.agents[tid]
+    let dist = me.pos.dist(tgt.pos)
+    let (lo, hi) = tgt.body()
+    let at = if b.rng.unit() < b.head_bias { tgt.head() } else { lo.add(hi).scale(0.5) }
+    let jitter: f32 = if me.flash_blind > 0.25 { 18.0 } else if b.easy { 5.5 } else { 0.9 }
+    let (dyaw, dpitch) = aim_error(me, at)
+    dyaw += b.rng.range(-jitter, jitter)
+    dpitch += b.rng.range(-jitter * 0.5, jitter * 0.5)
+    let max_yaw: f32 = if b.easy { 12.0 } else { 24.0 }
+    let max_pitch: f32 = if b.easy { 8.0 } else { 14.0 }
+    act.yaw_delta = dyaw.clamp(-max_yaw * tick_scale, max_yaw * tick_scale)
+    act.pitch_delta = dpitch.clamp(-max_pitch * tick_scale, max_pitch * tick_scale)
+
+    let aligned = dyaw.abs() < 6.5 && dpitch.abs() < 5.5 && me.flash_blind < 0.35
+    if aligned && !me.weapon.is_reloading() {
+        act.shoot = !b.easy || b.rng.unit() < 0.45
+        if dist > 9.0 {
+            act.crouch = me.weapon.kind != .Spectre
+            act.move_right = b.strafe_dir * 0.2
+        } else {
+            act.move_right = b.strafe_dir * 0.85
+            act.move_forward = if dist < 4.5 { -0.4 } else { 0.1 }
+        }
+    } else {
+        act.move_right = b.strafe_dir * 0.9
+        act.move_forward = if dist > 16.0 { 0.5 } else { 0.0 }
+    }
+    if sim.abilities_enabled && act.cast_ability.is_none() && dist > 6.0 && dist < 18.0 {
+        for slot in 0..2u64 {
+            if me.ability_cooldowns[slot] <= 0.01 && me.look.abilities[slot] is .Flash | .Smoke | .Dash && b.rng.unit() < 0.06 * tick_scale {
+                act.cast_ability = .Some((slot + 1).to_u8())
+                break
+            }
+        }
+    }
+}
+
+priv fn Bot.roam(mut b: Bot, sim: Simulation, id: u64, tick_scale: f32, mut act: AgentAction) needs { Libm } {
+    let me: view AgentState = sim.agents[id]
+    let dt = sim.dt
+    if b.target_wp >= sim.map.waypoints.len() { b.target_wp = 0 }
+    let cur: view Waypoint = sim.map.waypoints[b.target_wp]
+    if me.pos.dist_xz(cur.pos) < 2.2 || b.stuck_ticks.to_f32() * dt > 0.7 {
+        b.stuck_ticks = 0
+        let chosen = cur.neighbors[b.rng.below(cur.neighbors.len())]
+        let best = std.f32.INFINITY
+        for other in sim.agents {
+            if other.id == id || !other.alive || !sim.is_revealed(id, other.id) { continue }
+            for n in cur.neighbors {
+                let d = sim.map.waypoints[n].pos.dist_xz(other.pos)
+                if d < best {
+                    best = d
+                    chosen = n
+                }
+            }
+        }
+        b.target_wp = chosen
+    }
+    let to = sim.map.waypoints[b.target_wp].pos.sub(me.pos)
+    let dyaw = to_degrees(wrap_angle(Libm.atan2(to.x, to.z) - me.yaw))
+    act.yaw_delta = dyaw.clamp(-18.0 * tick_scale, 18.0 * tick_scale)
+    act.pitch_delta = (-to_degrees(me.pitch)).clamp(-10.0 * tick_scale, 10.0 * tick_scale)
+    act.move_forward = 1.0
+    let ahead = me.pos.add(forward_xz_from_yaw(me.yaw).scale(1.1))
+    if sim.map.collides(ahead.x, ahead.z, me.pos.y, 0.45) {
+        act.move_right = b.strafe_dir
+        act.yaw_delta = b.strafe_dir * 20.0 * tick_scale
+        if b.stuck_ticks.to_f32() * dt > 0.3 && me.grounded { act.jump = true }
+    }
+    if me.weapon.ammo < me.weapon.kind.spec().mag_size / 2 && !me.weapon.is_reloading() { act.reload = true }
+}

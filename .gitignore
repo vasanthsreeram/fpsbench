@@ -1,8 +1,10 @@
-/target/
+/.blood/
+/build/
 /runs/
 /web-dist/
+/target/
 /.worktrees/
-/frontend/node_modules/
+node_modules/
 keyholder.app.json
 .env
 .env.*
@@ -10,6 +12,5 @@ keyholder.app.json
 *.mjpeg
 *.log
 .DS_Store
-
 __pycache__/
 *.pyc

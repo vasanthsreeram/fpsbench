@@ -1,0 +1,215 @@
+namespace fpsbench
+
+/// A picture being drawn: three bytes per pixel, and how far away each pixel is.
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+    pub depth: Vec<f32>
+}
+
+const INK: [u8; 3] = [15, 18, 24]
+const SURFACE: [u8; 3] = [23, 28, 38]
+const LINE: [u8; 3] = [64, 76, 98]
+const TEXT: [u8; 3] = [241, 245, 249]
+const MUTED: [u8; 3] = [148, 163, 184]
+const MINT: [u8; 3] = [34, 197, 94]
+const AMBER: [u8; 3] = [245, 158, 11]
+const CORAL: [u8; 3] = [255, 75, 75]
+const SKY: [u8; 3] = [28, 176, 246]
+const WHITE: [u8; 3] = [255, 255, 255]
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas {
+    let depth: Vec<f32> = Vec.with_capacity(width * height)
+    for _ in 0..width * height { depth.push(std.f32.INFINITY) }
+    Canvas { width, height, rgb: Vec.zeroed_u8(width * height * 3), depth }
+}
+
+pub fn Canvas.w(c: Canvas) -> i32 { c.width.to_i32() }
+pub fn Canvas.h(c: Canvas) -> i32 { c.height.to_i32() }
+
+/// How many pixels one step of the display takes: 1 up to 720 lines, 3 at 1080.
+pub fn Canvas.unit(c: Canvas) -> i32 { std.num.max(c.h() / 360, 1) }
+
+@inline
+pub fn Canvas.set(mut c: Canvas, x: i32, y: i32, rgb: [u8; 3]) {
+    if x < 0 || y < 0 || x >= c.width.to_i32() || y >= c.height.to_i32() { return }
+    let i = (y.to_u64() * c.width + x.to_u64()) * 3
+    c.rgb[i] = rgb[0]
+    c.rgb[i + 1] = rgb[1]
+    c.rgb[i + 2] = rgb[2]
+}
+
+@inline
+pub fn Canvas.blend(mut c: Canvas, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    if x < 0 || y < 0 || x >= c.width.to_i32() || y >= c.height.to_i32() { return }
+    let i = (y.to_u64() * c.width + x.to_u64()) * 3
+    let keep = 1.0 - alpha
+    c.rgb[i] = (c.rgb[i].to_f32() * keep + rgb[0].to_f32() * alpha).to_u8()
+    c.rgb[i + 1] = (c.rgb[i + 1].to_f32() * keep + rgb[1].to_f32() * alpha).to_u8()
+    c.rgb[i + 2] = (c.rgb[i + 2].to_f32() * keep + rgb[2].to_f32() * alpha).to_u8()
+}
+
+/// Draws one pixel solid from 0.99 up, and mixed below.
+@inline
+priv fn Canvas.put(mut c: Canvas, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    if alpha >= 0.99 { c.set(x, y, rgb) } else { c.blend(x, y, rgb, alpha) }
+}
+
+pub fn Canvas.rect(mut c: Canvas, x0: i32, y0: i32, w: i32, h: i32, rgb: [u8; 3], alpha: f32 = 1.0) {
+    for y in std.num.max(y0, 0)..std.num.min(y0 + h, c.h()) {
+        for x in std.num.max(x0, 0)..std.num.min(x0 + w, c.w()) { c.put(x, y, rgb, alpha) }
+    }
+}
+
+pub fn Canvas.line(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, rgb: [u8; 3]) {
+    let x = x0
+    let y = y0
+    let dx = (x1 - x0).abs()
+    let dy = -(y1 - y0).abs()
+    let sx: i32 = if x0 < x1 { 1 } else { -1 }
+    let sy: i32 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    while true {
+        c.set(x, y, rgb)
+        if x == x1 && y == y1 { break }
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+}
+
+pub fn Canvas.thick_line(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, rgb: [u8; 3]) {
+    let half = t / 2
+    for oy in 0..t {
+        for ox in 0..t { c.line(x0 + ox - half, y0 + oy - half, x1 + ox - half, y1 + oy - half, rgb) }
+    }
+}
+
+/// A circle's outline, drawn only between the low corner and the high one.
+pub fn Canvas.ring(mut c: Canvas, cx: i32, cy: i32, r: i32, rgb: [u8; 3], lo: (i32, i32), hi: (i32, i32)) {
+    let x = r
+    let y: i32 = 0
+    let err = 1 - x
+    while x >= y {
+        let at: [(i32, i32); 8] = [(x, y), (y, x), (-y, x), (-x, y), (-x, -y), (-y, -x), (y, -x), (x, -y)]
+        for p in at {
+            let px = cx + p.0
+            let py = cy + p.1
+            if px >= lo.0 && px < hi.0 && py >= lo.1 && py < hi.1 { c.set(px, py, rgb) }
+        }
+        y += 1
+        if err < 0 { err += 2 * y + 1 } else {
+            x -= 1
+            err += 2 * (y - x + 1)
+        }
+    }
+}
+
+pub fn Canvas.disc(mut c: Canvas, cx: i32, cy: i32, r: i32, rgb: [u8; 3], alpha: f32 = 1.0) {
+    for dy in -r..=r {
+        for dx in -r..=r { if dx * dx + dy * dy <= r * r { c.blend(cx + dx, cy + dy, rgb, alpha) } }
+    }
+}
+
+pub fn Canvas.text(mut c: Canvas, x: i32, y: i32, text: str, scale: i32, rgb: [u8; 3]) {
+    let left = x
+    for ch in text.chars() {
+        let rows = glyph(ch)
+        for row in 0..7i32 {
+            for col in 0..5i32 {
+                let bit: u8 = 16 >> col.to_u8()
+                if rows[row.to_u64()] & bit != 0 { c.rect(left + col * scale, y + row * scale, scale, scale, rgb) }
+            }
+        }
+        left += 6 * scale
+    }
+}
+
+pub fn text_w(text: str, s: i32) -> i32 {
+    let n: i32 = 0
+    for _ in text.chars() { n += 1 }
+    std.num.max(n * 6 - 1, 0) * s
+}
+
+pub fn pill_w(text: str, s: i32) -> i32 { text_w(text, s) + 10 * s }
+priv fn border_px(u: i32) -> i32 { if u >= 4 { 3 } else { 2 } }
+
+/// A light version of a dark color, for text.
+pub fn lighten(c: [u8; 3]) -> [u8; 3] {
+    if c[0].to_u32() * 3 + c[1].to_u32() * 6 + c[2].to_u32() >= 1400 { return c }
+    [((c[0].to_u32() + 460) / 3).to_u8(), ((c[1].to_u32() + 472) / 3).to_u8(), ((c[2].to_u32() + 488) / 3).to_u8()]
+}
+
+/// Whether a pixel is inside a rectangle with round corners.
+@inline
+priv fn in_round(px: i32, py: i32, w: i32, h: i32, r: i32) -> bool {
+    if px < 0 || py < 0 || px >= w || py >= h { return false }
+    let qx: i32 = if px < r { r - px } else if px >= w - r { px - (w - r) + 1 } else { 0 }
+    let qy: i32 = if py < r { r - py } else if py >= h - r { py - (h - r) + 1 } else { 0 }
+    qx * qx + qy * qy <= r * r
+}
+
+priv fn corner(w: i32, h: i32, r: i32) -> i32 { std.num.max(std.num.min(std.num.min(r, w / 2), h / 2), 0) }
+
+pub fn Canvas.round_rect(mut c: Canvas, x0: i32, y0: i32, w: i32, h: i32, radius: i32, rgb: [u8; 3], alpha: f32 = 1.0) {
+    let r = corner(w, h, radius)
+    for y in std.num.max(y0, 0)..std.num.min(y0 + h, c.h()) {
+        for x in std.num.max(x0, 0)..std.num.min(x0 + w, c.w()) { if in_round(x - x0, y - y0, w, h, r) { c.put(x, y, rgb, alpha) } }
+    }
+}
+
+pub fn Canvas.round_border(mut c: Canvas, x0: i32, y0: i32, w: i32, h: i32, radius: i32, t: i32, rgb: [u8; 3]) {
+    let r = corner(w, h, radius)
+    let inner = std.num.max(r - t, 0)
+    for y in std.num.max(y0, 0)..std.num.min(y0 + h, c.h()) {
+        for x in std.num.max(x0, 0)..std.num.min(x0 + w, c.w()) {
+            if in_round(x - x0, y - y0, w, h, r) && !in_round(x - x0 - t, y - y0 - t, w - 2 * t, h - 2 * t, inner) { c.set(x, y, rgb) }
+        }
+    }
+}
+
+pub fn Canvas.border(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, t: i32, rgb: [u8; 3]) {
+    c.rect(x, y, w, t, rgb)
+    c.rect(x, y + h - t, w, t, rgb)
+    c.rect(x, y, t, h, rgb)
+    c.rect(x + w - t, y, t, h, rgb)
+}
+
+pub fn Canvas.card(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, u: i32, border: [u8; 3]) {
+    c.round_rect(x, y, w, h, 3 * u + 2, INK, 0.84)
+    c.round_border(x, y, w, h, 3 * u + 2, border_px(u), border)
+}
+
+/// A label with round ends. Answers its width.
+pub fn Canvas.pill(mut c: Canvas, x: i32, y: i32, text: str, s: i32, accent: [u8; 3]) -> i32 {
+    let w = pill_w(text, s)
+    let h = 11 * s
+    c.round_rect(x, y, w, h, h / 2, INK, 0.9)
+    c.round_rect(x, y, w, h, h / 2, accent, 0.24)
+    c.round_border(x, y, w, h, h / 2, std.num.min(s + 1, 3), accent)
+    c.text(x + 5 * s, y + 2 * s, text, s, TEXT)
+    w
+}
+
+pub fn Canvas.bar(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, part: f32, rgb: [u8; 3]) {
+    c.round_rect(x, y, w, h, h / 2, [40, 48, 62])
+    let fill = (w.to_f32() * part.clamp(0.0, 1.0)).to_i32()
+    if fill > 0 { c.round_rect(x, y, std.num.max(fill, h), h, h / 2, rgb) }
+}
+
+/// Copies a whole picture in. What doesn't fit on the right or at the bottom is cut off.
+pub fn Canvas.paste(mut c: Canvas, src: Canvas, x0: u64, y0: u64) {
+    if x0 >= c.width { return }
+    let n = std.num.min(src.width, c.width - x0) * 3
+    for y in 0..src.height {
+        if y0 + y >= c.height { return }
+        c.rgb.copy_from_slice(((y0 + y) * c.width + x0) * 3, src.rgb, y * src.width * 3, n)
+    }
+}

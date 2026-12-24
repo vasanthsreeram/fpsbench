@@ -1,0 +1,347 @@
+namespace fpsbench
+
+@derive(Copy, Eq)
+pub enum PeekStyle { Wide, Jiggle, Hold, Crouch }
+
+pub fn PeekStyle.id(p: PeekStyle) -> str { match p { .Wide => "Wide", .Jiggle => "Jiggle", .Hold => "Hold", .Crouch => "Crouch" } }
+
+pub fn PeekStyle.parse(s: str) -> Option<PeekStyle> {
+    match lower(s) {
+        "wide" | "wide_peek" | "widepeek" => .Some(.Wide),
+        "jiggle" | "jiggle_peek" | "jigglepeek" | "shoulder" => .Some(.Jiggle),
+        "hold" | "angle" | "static" | "anchor" => .Some(.Hold),
+        "crouch" | "crouch_peek" | "crouchpeek" => .Some(.Crouch),
+        _ => .None,
+    }
+}
+
+/// How the fast brain plays. The slow brain changes these numbers during a match.
+@derive(Copy, Eq)
+pub struct Harness {
+    pub aggression: f32 = 0.55
+    pub preferred_range: f32 = 13.0
+    pub strafe_cadence: f32 = 0.85
+    pub burst_vs_tap_dist: f32 = 14.0
+    pub peek_style: PeekStyle = .Jiggle
+    pub retreat_hp: f32 = 30.0
+    pub preaim_sensitivity: f32 = 1.0
+    pub aim_head_bias: f32 = 0.72
+    pub zone_preference: Option<ZoneId> = .None
+    pub weapon_choice: Option<WeaponKind> = .None
+}
+
+/// The slow brain's current order.
+@derive(Eq)
+pub struct Order {
+    pub directive: str = "BALANCED_ROAM"
+    pub focus_enemy: Option<str> = .None
+    pub avoid_zone: Option<ZoneId> = .None
+    pub rationale: str = "Initial baseline S1 harness"
+}
+
+pub struct Change { pub field: str, pub old: str, pub new: str }
+
+priv fn json_zone(z: Option<ZoneId>) -> str { if z is .Some(v) { "\"${v.id()}\"" } else { "null" } }
+priv fn json_gun(w: Option<WeaponKind>) -> str { if w is .Some(v) { "\"${v.id()}\"" } else { "null" } }
+priv fn json_text(t: Option<str>) -> str { if t is .Some(v) { quoted(v) } else { "null" } }
+
+pub fn Harness.json(h: Harness) -> str {
+    "{\"aggression\":${num(h.aggression)},\"preferred_range\":${num(h.preferred_range)},\"strafe_cadence\":${num(h.strafe_cadence)},\"burst_vs_tap_dist\":${num(h.burst_vs_tap_dist)},\"peek_style\":\"${h.peek_style.id()}\",\"retreat_hp\":${num(h.retreat_hp)},\"preaim_sensitivity\":${num(h.preaim_sensitivity)},\"aim_head_bias\":${num(h.aim_head_bias)},\"zone_preference\":${json_zone(h.zone_preference)},\"weapon_choice\":${json_gun(h.weapon_choice)}}"
+}
+
+pub fn Order.json(o: Order) -> str {
+    "{\"active_directive\":${quoted(o.directive)},\"focus_enemy\":${json_text(o.focus_enemy)},\"avoid_zone\":${json_zone(o.avoid_zone)},\"rationale\":${quoted(o.rationale)}}"
+}
+
+/// A reply's `config` and `context` parts, or the reply itself where it has none.
+priv struct Patch { root: std.json.Value, config: std.json.Value, context: std.json.Value }
+
+priv fn part(root: std.json.Value, names: [str]) -> std.json.Value {
+    for n in names { if root.get_view(n) is .Some(v) { return if v.is_object() { v.to_owned() } else { root.clone() } } }
+    root.clone()
+}
+
+priv fn Patch.config(p: Patch, key: str) -> Option<view std.json.Value> from { p } { if p.config.get_view(key).is_some() { p.config.get_view(key) } else { p.root.get_view(key) } }
+priv fn Patch.context(p: Patch, key: str) -> Option<view std.json.Value> from { p } { if p.context.get_view(key).is_some() { p.context.get_view(key) } else { p.root.get_view(key) } }
+
+/// Reads one number, keeps it within its limits and notes the change if there is one.
+priv fn Patch.number(p: Patch, key: str, now: f32, lo: f32, hi: f32, step: f32, decimals: u8, mut out: Vec<Change>) -> f32 {
+    let .Some(v) = p.config(key) else { return now }
+    let .Some(x) = json_number(v) else { return now }
+    let to = x.clamp(lo, hi)
+    if (to - now).abs() <= step { return now }
+    out.push(Change { field: key.clone(), old: fixed(now, decimals), new: fixed(to, decimals) })
+    to
+}
+
+/// What a field asks for: `.None` leaves it alone, `.Some("")` clears it.
+priv fn wish(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    if x.is_null() { return .Some("") }
+    let .Some(s) = x.as_str() else { return .None }
+    if lower(s) is "none" | "null" { .Some("") } else { .Some(s.trim().clone()) }
+}
+
+priv fn some_or_none(s: str) -> str { if s.is_empty() { "None" } else { "Some($s)" } }
+priv fn zone_text(z: Option<ZoneId>) -> str { some_or_none(if z is .Some(v) { v.id() } else { "" }) }
+priv fn gun_text(w: Option<WeaponKind>) -> str { some_or_none(if w is .Some(v) { v.id() } else { "" }) }
+
+priv fn read_zone(v: Option<view std.json.Value>, field: str, now: Option<ZoneId>, mut out: Vec<Change>) -> Option<ZoneId> {
+    let .Some(s) = wish(v) else { return now }
+    let to = ZoneId.parse(s)
+    if to == now || to.is_none() && !s.is_empty() { return now }
+    out.push(Change { field: field.clone(), old: zone_text(now), new: zone_text(to) })
+    to
+}
+
+/// One line without spaces at its ends, cut to a length.
+priv fn tidy(s: str, max: u64) -> str { cut(s.trim().replace("\n", " ").replace("\r", " "), max) }
+
+/// Applies a slow brain's reply. What it leaves out or gets wrong stays as it was.
+pub fn read_patch(harness: Harness, order: Order, raw: str) -> Result<(Harness, Order, Vec<Change>), str> {
+    let root = match move reply_object(raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let p = Patch { config: part(root, ["config", "s1_config", "harness"]), context: part(root, ["context", "tactical_context"]), root }
+    let h = harness
+    let o = order.clone()
+    let out: Vec<Change> = []
+    h.aggression = p.number("aggression", h.aggression, 0.0, 1.0, 0.0001, 2, mut out)
+    h.preferred_range = p.number("preferred_range", h.preferred_range, 5.0, 28.0, 0.001, 1, mut out)
+    h.strafe_cadence = p.number("strafe_cadence", h.strafe_cadence, 0.25, 2.0, 0.0001, 2, mut out)
+    h.burst_vs_tap_dist = p.number("burst_vs_tap_dist", h.burst_vs_tap_dist, 4.0, 30.0, 0.001, 1, mut out)
+    if wish(p.config("peek_style")) is .Some(s) && PeekStyle.parse(s) is .Some(style) && style != h.peek_style {
+        out.push(Change { field: "peek_style", old: h.peek_style.id(), new: style.id() })
+        h.peek_style = style
+    }
+    h.retreat_hp = p.number("retreat_hp", h.retreat_hp, 0.0, 85.0, 0.001, 0, mut out)
+    h.preaim_sensitivity = p.number("preaim_sensitivity", h.preaim_sensitivity, 0.4, 1.5, 0.0001, 2, mut out)
+    h.aim_head_bias = p.number("aim_head_bias", h.aim_head_bias, 0.35, 0.98, 0.0001, 2, mut out)
+    h.zone_preference = read_zone(p.config("zone_preference"), "zone_preference", h.zone_preference, mut out)
+    if wish(p.config("weapon_choice")) is .Some(s) {
+        let gun = WeaponKind.parse(s)
+        if gun != h.weapon_choice && (gun.is_some() || s.is_empty()) {
+            out.push(Change { field: "weapon_choice", old: gun_text(h.weapon_choice), new: gun_text(gun) })
+            h.weapon_choice = gun
+        }
+    }
+    if p.context("active_directive") is .Some(v) && v.as_str() is .Some(s) {
+        let to = tidy(s, 64)
+        if !to.is_empty() && to != o.directive {
+            out.push(Change { field: "active_directive", old: o.directive.clone(), new: to.clone() })
+            o.directive = to
+        }
+    }
+    if wish(p.context("focus_enemy")) is .Some(s) {
+        let name = std.text.ascii_upper_str(tidy(s, 24))
+        let to: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+        if to != o.focus_enemy {
+            out.push(Change { field: "focus_enemy", old: some_or_none(if o.focus_enemy is .Some(f) { quoted(f) } else { "" }), new: some_or_none(if name.is_empty() { "" } else { quoted(name) }) })
+            o.focus_enemy = to
+        }
+    }
+    o.avoid_zone = read_zone(p.context("avoid_zone"), "avoid_zone", o.avoid_zone, mut out)
+    if p.context("rationale") is .Some(v) && v.as_str() is .Some(s) && !tidy(s, 200).is_empty() { o.rationale = tidy(s, 200) }
+    .Ok((h, move o, move out))
+}
+
+/// The fast brain: acts every tick, the way its harness says.
+pub struct FastBrain {
+    priv rng: Rng
+    priv target_wp: u64
+    priv strafe_dir: f32 = 1.0
+    priv strafe_timer: f32 = 0.85
+    priv stuck_ticks: u32 = 0
+    priv last_x: f32 = 0.0
+    priv last_z: f32 = 0.0
+    priv jiggle_stop: u32 = 0
+}
+
+pub fn FastBrain.new(seed: u64, start_wp: u64) -> FastBrain { FastBrain { rng: Rng.new(seed), target_wp: start_wp } }
+
+priv fn is_focus(o: Order, id: u64) -> bool { o.focus_enemy is .Some(f) && std.text.ascii_upper_str(f) == agent_name(id) }
+
+pub fn FastBrain.decide(mut b: FastBrain, sim: Simulation, id: u64, h: Harness, o: Order) -> AgentAction needs { Libm } {
+    let act = AgentAction {}
+    let me: view AgentState = sim.agents[id]
+    if !me.alive {
+        b.jiggle_stop = 0
+        return act
+    }
+    b.strafe_timer -= sim.dt
+    if b.strafe_timer <= 0.0 {
+        b.strafe_dir = if b.rng.unit() < 0.5 { -1.0 } else { 1.0 }
+        let lo = (h.strafe_cadence * 0.6).clamp(0.15, 2.0)
+        let hi = (h.strafe_cadence * 1.4).clamp(lo + 0.05, 2.5)
+        b.strafe_timer = b.rng.range(lo, hi)
+        if h.peek_style == .Jiggle { b.jiggle_stop = 2 }
+    }
+    if b.jiggle_stop > 0 { b.jiggle_stop -= 1 }
+    let dx = me.pos.x - b.last_x
+    let dz = me.pos.z - b.last_z
+    if dx * dx + dz * dz < 0.002 { b.stuck_ticks += 1 } else { b.stuck_ticks = 0 }
+    b.last_x = me.pos.x
+    b.last_z = me.pos.z
+
+    // The closest enemy in view, where the one to focus on counts as closer.
+    let enemy: Option<u64> = .None
+    let best = std.f32.INFINITY
+    for other in sim.agents {
+        if other.id == id || !other.alive || !sim.can_see(id, other.id) { continue }
+        let score = me.pos.dist(other.pos)
+        if is_focus(o, other.id) { score *= 0.65 }
+        if score < best {
+            best = score
+            enemy = .Some(other.id)
+        }
+    }
+    if h.weapon_choice is .Some(gun) && gun != me.weapon.kind && enemy.is_none() { act.switch_weapon = .Some(gun.name()) }
+    if me.weapon.ammo <= 2 && !me.weapon.is_reloading() { act.reload = true }
+    if sim.abilities_enabled {
+        for slot in 0..2u64 {
+            if me.ability_cooldowns[slot] > 0.01 { continue }
+            let kind = me.look.abilities[slot]
+            if kind == .Heal && me.hp < (h.retreat_hp + 40.0).min(85.0) { act.cast_ability = .Some((slot + 1).to_u8()) }
+            if kind == .Recon && b.rng.unit() < 0.014 + h.aggression * 0.014 { act.cast_ability = .Some((slot + 1).to_u8()) }
+        }
+    }
+    if enemy is .Some(t) { b.fight(sim, me, sim.agents[t], h, mut act) } else { b.roam(sim, me, h, o, mut act) }
+    act
+}
+
+priv fn FastBrain.fight(mut b: FastBrain, sim: Simulation, me: AgentState, tgt: AgentState, h: Harness, mut act: AgentAction) needs { Libm } {
+    let dist = me.pos.dist(tgt.pos)
+    let far = dist > h.burst_vs_tap_dist
+    let head_chance = if far { (h.aim_head_bias + 0.1).min(0.98) } else { h.aim_head_bias }
+    let (lo, hi) = tgt.body()
+    let at = if b.rng.unit() < head_chance { tgt.head() } else { lo.add(hi).scale(0.5) }
+    let jitter = if me.flash_blind > 0.25 { 18.0 } else { (1.15 - h.preaim_sensitivity * 0.45).clamp(0.35, 1.15) }
+    let (dyaw, dpitch) = aim_error(me, at)
+    dyaw += b.rng.range(-jitter, jitter)
+    dpitch += b.rng.range(-jitter * 0.5, jitter * 0.5)
+    let max_yaw = (22.0 * h.preaim_sensitivity).clamp(14.0, 34.0)
+    let max_pitch = (13.0 * h.preaim_sensitivity).clamp(9.0, 20.0)
+    act.yaw_delta = dyaw.clamp(-max_yaw, max_yaw)
+    act.pitch_delta = dpitch.clamp(-max_pitch, max_pitch)
+
+    let loading = me.weapon.is_reloading()
+    if me.hp + me.armor * 0.4 <= h.retreat_hp {
+        act.move_forward = -1.0
+        act.move_right = b.strafe_dir * 0.85
+        if sim.abilities_enabled && act.cast_ability.is_none() {
+            for slot in 0..2u64 {
+                if me.ability_cooldowns[slot] <= 0.01 && me.look.abilities[slot] is .Dash | .Smoke | .Heal {
+                    act.cast_ability = .Some((slot + 1).to_u8())
+                    break
+                }
+            }
+        }
+        if dyaw.abs() < 6.0 && dpitch.abs() < 5.0 && !loading { act.shoot = true }
+        return
+    }
+
+    let yaw_ok: f32 = if far { 4.8 } else { 6.8 }
+    let pitch_ok: f32 = if far { 4.2 } else { 5.8 }
+    let kind = me.weapon.kind
+    let can_crouch = kind != .Spectre
+    if dyaw.abs() < yaw_ok && dpitch.abs() < pitch_ok && me.flash_blind < 0.35 && !loading {
+        let tap = far || kind is .Operator | .Sheriff
+        let steady = me.weapon.recoil_heat < (if tap { 1.35 } else { 3.6 })
+        act.shoot = steady
+        match h.peek_style {
+            .Hold => act.crouch = can_crouch,
+            .Crouch => {
+                act.crouch = dist > 6.5 && can_crouch
+                act.move_right = if tap { 0.0 } else { b.strafe_dir * 0.25 }
+            },
+            .Jiggle => if !tap {
+                act.move_right = b.strafe_dir * 0.65
+                act.move_forward = keep_range(dist, h)
+            } else if b.jiggle_stop > 0 || me.speed() < 1.6 { act.crouch = dist > 18.0 && can_crouch } else {
+                act.move_right = b.strafe_dir * 0.9
+                act.shoot = false
+            },
+            .Wide => {
+                act.move_right = b.strafe_dir * (if tap { 0.35 } else { 0.95 })
+                act.move_forward = keep_range(dist, h)
+                act.crouch = dist > 16.0 && can_crouch
+            },
+        }
+    } else {
+        act.move_right = b.strafe_dir * 0.85
+        act.move_forward = keep_range(dist, h)
+    }
+    if sim.abilities_enabled && act.cast_ability.is_none() && dist > 6.0 && dist < 19.0 {
+        for slot in 0..2u64 {
+            if me.ability_cooldowns[slot] <= 0.01 && me.look.abilities[slot] is .Flash | .Smoke | .Dash && b.rng.unit() < 0.03 + h.aggression * 0.05 {
+                act.cast_ability = .Some((slot + 1).to_u8())
+                break
+            }
+        }
+    }
+}
+
+priv fn keep_range(dist: f32, h: Harness) -> f32 {
+    if dist > h.preferred_range + 3.0 { (0.25 + h.aggression * 0.75).clamp(0.0, 1.0) } else if dist < h.preferred_range - 3.5 { (-0.55 + h.aggression * 0.3).clamp(-0.8, 0.0) } else { 0.0 }
+}
+
+priv fn FastBrain.roam(mut b: FastBrain, sim: Simulation, me: AgentState, h: Harness, o: Order, mut act: AgentAction) needs { Libm } {
+    if b.target_wp >= sim.map.waypoints.len() { b.target_wp = 0 }
+    if me.pos.dist_xz(sim.map.waypoints[b.target_wp].pos) < 2.2 || b.stuck_ticks > 14 {
+        b.stuck_ticks = 0
+        b.target_wp = b.next_waypoint(sim, me, h, o)
+    }
+    let to = sim.map.waypoints[b.target_wp].pos.sub(me.pos)
+    let yaw = Libm.atan2(to.x, to.z)
+    // Looks at a close enemy on the minimap if that's roughly where it's going.
+    if h.preaim_sensitivity >= 0.9 {
+        let closest: f32 = 18.0
+        for other in sim.agents {
+            if other.id == me.id || !other.alive || !sim.is_revealed(me.id, other.id) { continue }
+            let d = me.pos.dist_xz(other.pos)
+            if d < closest {
+                closest = d
+                let e = other.pos.sub(me.pos)
+                let e_yaw = Libm.atan2(e.x, e.z)
+                if wrap_angle(e_yaw - yaw).abs() < 0.75 { yaw = e_yaw }
+            }
+        }
+    }
+    let cap = (18.0 * h.preaim_sensitivity).clamp(12.0, 26.0)
+    act.yaw_delta = to_degrees(wrap_angle(yaw - me.yaw)).clamp(-cap, cap)
+    act.pitch_delta = (-to_degrees(me.pitch)).clamp(-10.0, 10.0)
+    act.move_forward = 1.0
+    let ahead = me.pos.add(forward_xz_from_yaw(me.yaw).scale(1.1))
+    if sim.map.collides(ahead.x, ahead.z, me.pos.y, 0.45) {
+        act.move_right = b.strafe_dir
+        act.yaw_delta = b.strafe_dir * 20.0
+        if b.stuck_ticks > 6 && me.grounded { act.jump = true }
+    }
+    if h.peek_style == .Hold && b.stuck_ticks == 0 && me.grounded { act.walk = true }
+    if me.weapon.ammo < me.weapon.kind.spec().mag_size / 2 && !me.weapon.is_reloading() { act.reload = true }
+}
+
+priv fn FastBrain.next_waypoint(mut b: FastBrain, sim: Simulation, me: AgentState, h: Harness, o: Order) -> u64 {
+    let wps: view Vec<Waypoint> = sim.map.waypoints
+    let next = wps[b.target_wp].neighbors.clone()
+    let chosen = next[b.rng.below(next.len())]
+    let best = std.f32.NEG_INFINITY
+    let center: Option<Vec3> = .None
+    if h.zone_preference is .Some(z) { for w in sim.map.waypoints { if center.is_none() && w.zone == z { center = .Some(w.pos) } } }
+    for n in next {
+        let at = wps[n].pos
+        let score = b.rng.range(0.0, 2.5)
+        if h.zone_preference is .Some(z) {
+            if wps[n].zone == z { score += 10.0 * (1.2 - h.aggression * 0.4) } else if center is .Some(c) { score += (30.0 - at.dist_xz(c)).max(0.0) * 0.22 }
+        }
+        if o.avoid_zone is .Some(z) && wps[n].zone == z { score -= 12.0 }
+        for other in sim.agents {
+            if other.id == me.id || !other.alive || !sim.is_revealed(me.id, other.id) { continue }
+            let hunt = (h.aggression - 0.25) * 0.45 * (if is_focus(o, other.id) { 1.5 } else { 1.0 })
+            score += (35.0 - at.dist_xz(other.pos)).max(0.0) * hunt
+        }
+        if score > best {
+            best = score
+            chosen = n
+        }
+    }
+    chosen
+}

@@ -1,0 +1,103 @@
+namespace fpsbench
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    provide { Libm, std.tasks.PoolTasks } {
+        // A model program or a browser that hangs up early must not end the match.
+        std.sys.Process.ignore_sigpipe()
+        let cfg = try { Config.parse(std.os.args())? } catch {
+            UsageError { why } => {
+                std.sys.Stdio.eprintln("error: $why")
+                let _ = try std.sys.Stdio.write_out(HELP)
+                return 2
+            },
+        }
+        try {
+            if cfg.help { std.sys.Stdio.write_out(HELP)? } else {
+                match cfg.mode { .Match => run_match(cfg)?, .Bench => run_bench(cfg)?, .ProbeVision => run_probe(cfg)?, .Exam => run_exam(cfg)?, .Range => run_range(cfg)? }
+            }
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln("fatal: $e")
+            1
+        } }
+    }
+}
+
+/// Measures how fast the views render and encode, one after the other.
+priv fn run_bench(cfg: Config) needs { std.sys.Stdio, Libm } fails { std.sys.IoError } {
+    let sim = Simulation.new(5, 60.0, 20, cfg.seed)
+    let renderer = Renderer.new(sim.map)
+    let bots: Vec<Bot> = [Bot.new(cfg.seed + i * 131, i * 4 % 20) for i in 0..5u64]
+    let canvases: Vec<Canvas> = [Canvas.new(cfg.width, cfg.height) for _ in 0..5u64]
+    let started = std.perf.now_ns()
+    for _ in 0..cfg.bench_frames {
+        let actions: Vec<AgentAction> = []
+        for i in 0..5u64 { actions.push(bots[i].decide(sim, i)) }
+        let _ = sim.step(actions)
+        for i in 0..5u64 { renderer.draw(sim, i, mut canvases[i], .None, "") }
+    }
+    let secs = ((std.perf.now_ns() - started).to_f64() / 1000000000.0).max(0.000001)
+    let jpeg_started = std.perf.now_ns()
+    let bytes: u64 = 0
+    for _ in 0..20u64 { for c in canvases { bytes += c.jpeg(72).len() } }
+    let jpeg_secs = ((std.perf.now_ns() - jpeg_started).to_f64() / 1000000000.0).max(0.000001)
+    let ticks = cfg.bench_frames.to_f64()
+    std.sys.Stdio.write_out("=== FPSBENCH RENDER BENCHMARK (${cfg.width}x${cfg.height}) ===\nRender 5 POVs x ${cfg.bench_frames} ticks (${cfg.bench_frames.to_u64() * 5} POV frames) in ${fixed64(secs, 3)}s => ${fixed64(ticks * 5.0 / secs, 1)} single-POV FPS | ${fixed64(ticks / secs, 1)} simultaneous 5-POV FPS\nJPEG encode (q=72): ${fixed64(100.0 / jpeg_secs, 1)} frames/sec | avg size ${fixed64(bytes.to_f64() / 100.0 / 1024.0, 1)} KB\n")?
+}
+
+/// Puts one enemy in front of a vision model and follows what it does, step by step.
+priv fn run_probe(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, Libm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let sim = Simulation.new(5, 60.0, 20, cfg.seed)
+    sim.agents[0].pos = vec3(3.2, 0.0, 19.8)
+    sim.agents[1].pos = vec3(13.2, 0.0, 19.2)
+    let to = sim.agents[1].pos.sub(sim.agents[0].pos)
+    sim.agents[0].yaw = Libm.atan2(to.x, to.z) - 0.20
+    sim.agents[1].yaw = Libm.atan2(-to.x, -to.z)
+    for i in 0..2u64 {
+        sim.agents[i].pitch = 0.0
+        sim.agents[i].spawn_shield = 0.0
+    }
+    let renderer = Renderer.new(sim.map)
+    let canvas = Canvas.new(cfg.width, cfg.height)
+    let v = Vision.new(cfg, 0, if cfg.controller.contains("kh") { .Keyholder(cfg.kh_item.clone()) } else { .Http })
+    v.context_frames = 1
+    v.trace = std.path.join(cfg.out_dir, "vision_probe_trace.jsonl")
+    let _ = try std.sys.Fs.remove(v.trace)
+    std.sys.Stdio.write_out("=== FPSBENCH LIVE VISION PROBE (model=${cfg.model} steps=${cfg.probe_steps} ${cfg.width}x${cfg.height}) ===\n")?
+
+    for step in 0..cfg.probe_steps {
+        renderer.draw(sim, 0, mut canvas, .None, "")
+        let number = pad2(step)
+        save(std.path.join(cfg.out_dir, "probe_step_$number.png"), canvas.png())?
+        let r = v.ask_now(sim.tick, canvas.jpeg(72), VISION_SYSTEM_PROMPT)
+        let error = "None"
+        let act = AgentAction {}
+        match r.action { .Ok(a) => act = a.clone(), .Err(e) => error = quoted(e) }
+        std.sys.Stdio.write_out("step $number | ${r.latency_ms}ms | parsed=${r.action.is_ok()} | yaw=${signed1(act.yaw_delta)} pitch=${signed1(act.pitch_delta)} fwd=${signed1(act.move_forward)} strafe=${signed1(act.move_right)} shoot=${act.shoot} crouch=${act.crouch} | err=$error\n")?
+        if !r.excerpt.is_empty() { std.sys.Stdio.write_out("  raw: ${r.excerpt.replace("\n", " ")}\n")? }
+        let yaw = act.yaw_delta
+        let pitch = act.pitch_delta
+        for part in 0..4u64 {
+            act.yaw_delta = yaw.clamp(-18.0, 18.0)
+            act.pitch_delta = pitch.clamp(-10.0, 10.0)
+            yaw -= act.yaw_delta
+            pitch -= act.pitch_delta
+            if part > 0 {
+                act.cast_ability = .None
+                act.switch_weapon = .None
+                act.reload = false
+            }
+            let actions: Vec<AgentAction> = [act.clone()]
+            for k in sim.step(actions) { std.sys.Stdio.write_out("  >>> KILL! ${agent_name(k.killer)} killed ${agent_name(k.victim)} with ${k.weapon.name()} (HS=${k.headshot})\n")? }
+        }
+    }
+    let s = sim.agents[0].stats
+    std.sys.Stdio.write_out("PROBE SUMMARY: calls=${v.calls} parsed_ok=${v.read_ok} avg_latency=${v.average_ms()}ms | VEX shots=${s.shots_fired} hits=${s.hits} dmg=${fixed(s.damage_dealt, 0)} kills=${s.kills} hs=${s.headshots}\n")?
+}
+
+/// One digit after the point, and always a sign.
+priv fn signed1(x: f32) -> str {
+    let s = fixed(x, 1)
+    if s.starts_with("-") { s } else { "+$s" }
+}

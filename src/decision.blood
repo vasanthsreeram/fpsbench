@@ -1,0 +1,86 @@
+namespace fpsbench
+
+/// What an agent's action comes down to. In alphabetical order, as the replay lists them.
+@derive(Copy, Eq)
+pub enum Intent { Ability, Dead, Engage, Hold, Reload, Rotate, Track }
+
+const INTENTS: [Intent; 7] = [.Ability, .Dead, .Engage, .Hold, .Reload, .Rotate, .Track]
+
+pub fn Intent.label(i: Intent) -> str {
+    match i {
+        .Ability => "ABILITY", .Dead => "DEAD", .Engage => "ENGAGE", .Hold => "HOLD",
+        .Reload => "RELOAD", .Rotate => "ROTATE", .Track => "TRACK",
+    }
+}
+
+/// The name in the decision log.
+pub fn Intent.id(i: Intent) -> str {
+    match i {
+        .Ability => "Ability", .Dead => "Dead", .Engage => "Engage", .Hold => "Hold",
+        .Reload => "Reload", .Rotate => "Rotate", .Track => "Track",
+    }
+}
+
+pub fn Intent.color(i: Intent) -> [u8; 3] {
+    match i {
+        .Ability => [168, 140, 255], .Dead => [100, 116, 139], .Engage => [255, 75, 75], .Hold => [148, 163, 184],
+        .Reload => [255, 200, 0], .Rotate => [28, 176, 246], .Track => [245, 158, 11],
+    }
+}
+
+/// One decision, with the agent's state just before it acted.
+@derive(Copy)
+pub struct Decision {
+    pub tick: u64
+    pub time: f32
+    pub agent: u64
+    pub intent: Intent
+    pub target: Option<u64>
+    pub latency_us: u64
+    pub hp: f32
+    pub armor: f32
+    pub kills: u32
+    pub deaths: u32
+    pub weapon: WeaponKind
+    pub ammo: u16
+}
+
+pub fn Decision.latency_label(d: Decision) -> str {
+    if d.latency_us >= 10000 { return "${d.latency_us / 1000}MS" }
+    if d.latency_us >= 1000 { return "${fixed(d.latency_us.to_f32() / 1000.0, 1)}MS" }
+    "${d.latency_us}US"
+}
+
+pub fn describe(sim: Simulation, id: u64, act: AgentAction, latency_us: u64) -> Decision {
+    let me: view AgentState = sim.agents[id]
+    let target: Option<u64> = if me.alive { sim.nearest_visible(id) } else { .None }
+    let seen = target.is_some()
+    let intent: Intent = if !me.alive { .Dead } else if act.shoot && seen { .Engage } else if act.cast_ability.is_some() { .Ability } else if act.reload || me.weapon.is_reloading() { .Reload } else if seen { .Track } else if act.move_forward.abs() > 0.2 || act.move_right.abs() > 0.2 { .Rotate } else { .Hold }
+    Decision {
+        tick: sim.tick, time: sim.time, agent: id, intent, target, latency_us, hp: me.hp, armor: me.armor,
+        kills: me.stats.kills, deaths: me.stats.deaths, weapon: me.weapon.kind, ammo: me.weapon.ammo
+    }
+}
+
+/// `x` with this many digits after the point, rounded the way Rust prints it.
+pub fn fixed(x: f32, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f32_ties_even(mut s, x, decimals)
+    s
+}
+
+pub fn fixed64(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64_ties_even(mut s, x, decimals)
+    s
+}
+
+/// `s` as a JSON string, with its quotes.
+pub fn quoted(s: str) -> str { std.json.encode(s) }
+
+pub fn json_rgb(c: [u8; 3]) -> str { "[${c[0]},${c[1]},${c[2]}]" }
+/// A number the way the Rust version writes it in JSON.
+pub fn num(x: f32) -> str { std.json.encode(x) }
+pub fn num64(x: f64) -> str { std.json.encode(x) }
+pub fn json_vec(v: Vec3) -> str { "[${num(v.x)},${num(v.y)},${num(v.z)}]" }
+pub fn json_id(id: Option<u64>) -> str { if id is .Some(v) { "$v" } else { "null" } }

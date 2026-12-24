@@ -1,0 +1,106 @@
+namespace fpsbench
+
+const CAST_W: u64 = 1920
+const CAST_H: u64 = 1080
+const MAIN_W: u64 = 1440
+const MAIN_H: u64 = 810
+const TILE_W: u64 = 480
+const TILE_H: u64 = 270
+
+/// Picks whose view fills the broadcast.
+@derive(Copy)
+pub struct Director { pub featured: u64 = 0, priv hold: f32 = 0.0 }
+
+/// Cuts to a new killer after 2.5 seconds, or away from a dead agent after 1.5.
+pub fn Director.update(mut d: Director, sim: Simulation, kills: [KillEvent]) {
+    d.hold += sim.dt
+    let killer: Option<u64> = .None
+    for k in kills { if k.killer != d.featured { killer = .Some(k.killer) } }
+    if killer is .Some(id) {
+        if d.hold > 2.5 { d.cut_to(id) }
+        return
+    }
+    if !sim.agents[d.featured].alive && d.hold > 1.5 {
+        for id in sim.ranking() {
+            if sim.agents[id].alive {
+                d.cut_to(id)
+                return
+            }
+        }
+    }
+}
+
+priv fn Director.cut_to(mut d: Director, id: u64) {
+    d.featured = id
+    d.hold = 0.0
+}
+
+/// Puts the featured view, up to four others and the score cards into one 1080p picture.
+pub fn compose(mut out: Canvas, sim: Simulation, featured: u64, main_view: Canvas, tiles: [Canvas], last: [Decision], labels: [str]) {
+    out.paste(main_view, 0, 0)
+    out.border(0, 0, MAIN_W.to_i32(), MAIN_H.to_i32(), 3, sim.agents[featured].look.primary)
+    let slot: u64 = 0
+    for id in 0..sim.agents.len() {
+        if id == featured || slot >= 4 { continue }
+        out.paste(tiles[id], MAIN_W, slot * TILE_H)
+        out.border(MAIN_W.to_i32(), (slot * TILE_H).to_i32(), TILE_W.to_i32(), TILE_H.to_i32(), 2, sim.agents[id].look.primary)
+        slot += 1
+    }
+    for k in slot..4 { out.rect(MAIN_W.to_i32(), (k * TILE_H).to_i32(), TILE_W.to_i32(), TILE_H.to_i32(), INK) }
+    draw_board(mut out, sim, featured, last, labels)
+}
+
+priv fn draw_board(mut out: Canvas, sim: Simulation, featured: u64, last: [Decision], labels: [str]) {
+    let top = MAIN_H.to_i32()
+    let bw = MAIN_W.to_i32()
+    let bh = (CAST_H - MAIN_H).to_i32()
+    let pad: i32 = 16
+    out.rect(0, top, bw, bh, INK)
+    let ty = top + 14
+    out.text(pad, ty, "VAL ARENA", 3, TEXT)
+    let _ = out.pill(pad + text_w("VAL ARENA", 3) + 16, ty - 1, "PURE DECISION MODELS", 2, SKY)
+    let clock = clock_text(sim)
+    let cw = text_w(clock, 3)
+    out.text(bw - pad - cw, ty, clock, 3, TEXT)
+    let live = "LIVE ${agent_name(featured)}"
+    let _ = out.pill(bw - pad - cw - 16 - pill_w(live, 2), ty - 1, live, 2, CORAL)
+
+    let n = sim.agents.len().to_i32()
+    let gap: i32 = 12
+    let y = ty + 35
+    let h = top + bh - 14 - y
+    let w = (bw - 2 * pad - gap * (n - 1)) / n
+    for a in sim.agents {
+        let x = pad + a.id.to_i32() * (w + gap)
+        let on_air = a.id == featured
+        out.round_rect(x, y, w, h, 12, SURFACE)
+        out.round_border(x, y, w, h, 12, if on_air { 3 } else { 2 }, if on_air { a.look.primary } else { LINE })
+        draw_card(mut out, sim, a, x + 14, x + w - 14, y, last, labels)
+    }
+}
+
+priv fn draw_card(mut out: Canvas, sim: Simulation, a: AgentState, x: i32, right: i32, y: i32, last: [Decision], labels: [str]) {
+    out.round_rect(x, y + 13, 14, 14, 4, a.look.primary)
+    out.text(x + 22, y + 13, agent_name(a.id), 2, TEXT)
+    let place = sim.rank_of(a.id)
+    out.text_right(right, y + 13, "#$place", if place == 1 { AMBER } else { MUTED })
+
+    // Nothing has been decided before the first tick.
+    let known = a.id < last.len()
+    let model = if known { std.text.ascii_upper_str(labels[a.id]) } else { "IDLE" }
+    let wait = if known { last[a.id].latency_label() } else { "" }
+    let mw = out.pill(x, y + 38, model, 2, SKY)
+    if mw + 12 + text_w(wait, 2) < right - x { out.text_right(right, y + 42, wait, MUTED) }
+    let intent = if known { last[a.id].intent } else { Intent.Hold }
+    let iw = out.pill(x, y + 68, intent.label(), 2, intent.color())
+    if known && last[a.id].target is .Some(t) { out.text(x + iw + 10, y + 72, "> ${agent_name(t)}", 2, TEXT) }
+
+    out.text(x, y + 102, "K ${a.stats.kills}  D ${a.stats.deaths}", 2, TEXT)
+    out.text_right(right, y + 102, "HS ${a.stats.headshots}", AMBER)
+    out.text(x, y + 126, a.weapon.kind.name(), 2, lighten(a.weapon.kind.spec().accent))
+    out.text_right(right, y + 126, "${a.weapon.ammo}", TEXT)
+    out.bar(x, y + 150, right - x, 10, if a.alive { a.hp / 100.0 } else { 0.0 }, if a.alive { hp_color(a.hp) } else { MUTED })
+    out.bar(x, y + 166, right - x, 6, a.armor / 50.0, SKY)
+}
+
+priv fn Canvas.text_right(mut c: Canvas, right: i32, y: i32, text: str, rgb: [u8; 3]) { c.text(right - text_w(text, 2), y, text, 2, rgb) }

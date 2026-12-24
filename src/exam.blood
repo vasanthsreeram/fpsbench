@@ -1,0 +1,322 @@
+namespace fpsbench
+
+/// The kinds of address a decision model answers at.
+@derive(Copy, Eq)
+pub enum Provider { OpenAi, Gemini, SystemOne }
+
+/// One model's answers to one situation.
+priv struct Reply {
+    /// The place of the option it picked, or none when it gave no usable answer.
+    pick: Option<u64> = .None
+    /// The share it gave each option.
+    shares: Vec<f32> = []
+    survive: Option<f32> = .None
+    kill: Option<f32> = .None
+    round_trip_ms: u64 = 0
+    /// The model's own time as its service reports it, or the round trip.
+    model_ms: f64 = 0.0
+    tokens: u64 = 0
+    error: str = ""
+}
+
+const ASK_PLAN: str = "What should I do for the next second to get the most kills while staying alive?"
+const ASK_SURVIVE: str = "Will I still be alive 4 seconds from now, if I play sensibly?"
+const ASK_KILL: str = "Will I kill at least one enemy within the next 4 seconds, if I play sensibly?"
+
+/// The same three questions, in the shape each service expects.
+priv fn exam_body(p: Provider, model: str, text: str, open: Vec<u64>, picture: str) -> str {
+    let options: Vec<str> = []
+    for i in open {
+        let c = choice(i)
+        options.push(if p == .OpenAi { "{\"value\":\"${c.id}\",\"description\":${quoted(c.text)}}" } else { "\"${c.id}\":${quoted(c.text)}" })
+    }
+    let list = std.text.join(options, ",")
+    if p == .OpenAi {
+        let image = if picture.is_empty() { "" } else { ",{\"type\":\"input_image\",\"image_url\":\"$picture\"}" }
+        return "{\"model\":${quoted(model)},\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${quoted(text)}}$image]}],\"questions\":[{\"type\":\"choice\",\"name\":\"plan\",\"instructions\":${quoted(ASK_PLAN)},\"choices\":[$list]},{\"type\":\"predicate\",\"name\":\"survive\",\"instructions\":${quoted(ASK_SURVIVE)}},{\"type\":\"predicate\",\"name\":\"kill\",\"instructions\":${quoted(ASK_KILL)}}]}"
+    }
+    let questions = "{\"plan\":{\"type\":\"choice\",\"instructions\":${quoted(ASK_PLAN)},\"criteria\":{$list}},\"survive\":{\"type\":\"noul\",\"instructions\":${quoted(ASK_SURVIVE)}},\"kill\":{\"type\":\"noul\",\"instructions\":${quoted(ASK_KILL)}}}"
+    if p == .Gemini {
+        let image = if picture.is_empty() { "" } else { ",{\"type\":\"image\",\"mime_type\":\"image/jpeg\",\"data\":\"${picture.replace("data:image/jpeg;base64,", "")}\"}" }
+        return "{\"model\":${quoted(model)},\"input\":[{\"type\":\"text\",\"text\":${quoted(text)}}$image],\"questions\":$questions}"
+    }
+    let images = if picture.is_empty() { "" } else { ",\"images\":[\"$picture\"]" }
+    "{\"model\":${quoted(model)},\"state\":${quoted(text)}$images,\"questions\":$questions}"
+}
+
+/// An answer by its name, from a list or from an object.
+priv fn answer_named(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } {
+    let .Some(all) = v.get_view("answers") else { return .None }
+    if !all.is_array() { return all.get_view(name) }
+    for i in 0..all.len() { if all.at_view(i) is .Some(a) && text_at(a, "name") is .Some(n) && n == name { return all.at_view(i) } }
+    .None
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<f32> { if v.get_view(key) is .Some(x) { json_number(x) } else { .None } }
+
+priv fn yes_share(v: std.json.Value, name: str) -> Option<f32> {
+    let .Some(a) = answer_named(v, name) else { return .None }
+    let p = number_at(a, "noul")
+    if p.is_none() { p = number_at(a, "probability") }
+    if p is .Some(x) { .Some(x.clamp(0.0, 1.0)) } else { .None }
+}
+
+/// The share of one option, from `{"id": 0.4}` or `[{"value": "id", "probability": 0.4}]`.
+priv fn share_of(all: std.json.Value, id: str) -> f32 {
+    if !all.is_array() { return number_at(all, id) ?? 0.0 }
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text_at(o, "value") is .Some(v) && v == id { return number_at(o, "probability") ?? 0.0 } }
+    0.0
+}
+
+/// The milliseconds a service says the model itself took. Keyholder passes the reply's headers on.
+priv fn service_ms(v: std.json.Value) -> Option<f64> {
+    let .Some(h) = v.get_view("headers") else { return .None }
+    if text_at(h, "openai-processing-ms") is .Some(t) { return (try std.num.parse_f64(t)).ok() }
+    if text_at(h, "Server-Timing") is .Some(t) && t.contains("dur=") {
+        let after = t.split("dur=")[1].split(",")[0].trim().clone()
+        return (try std.num.parse_f64(after)).ok()
+    }
+    .None
+}
+
+priv fn read_exam(a: Answer, open: Vec<u64>) -> Reply {
+    let raw = match a.reply { .Ok(raw) => raw.clone(), .Err(e) => return Reply { error: cut(e, 200), round_trip_ms: a.latency_ms } }
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return Reply { error: "not JSON: ${cut(raw, 120)}", round_trip_ms: a.latency_ms } }
+    let inner = unwrap_body(v)
+    let .Some(plan) = answer_named(inner, "plan") else { return Reply { error: cut(raw, 200), round_trip_ms: a.latency_ms } }
+    let shares: Vec<f32> = []
+    if plan.get_view("probabilities") is .Some(all) { for i in open { shares.push(share_of(all, choice(i).id)) } }
+    let pick: Option<u64> = .None
+    let chosen = text_at(plan, "choice")
+    if chosen.is_none() { chosen = text_at(plan, "value") }
+    if chosen is .Some(id) { for i in 0..open.len() { if choice(open[i]).id == id { pick = .Some(i) } } }
+    let tokens: u64 = 0
+    if inner.get_view("usage") is .Some(u) { tokens = whole_at(u, "total_tokens") ?? 0 }
+    Reply {
+        pick, shares, survive: yes_share(inner, "survive"), kill: yes_share(inner, "kill"), round_trip_ms: a.latency_ms,
+        model_ms: service_ms(v) ?? a.latency_ms.to_f64(), tokens, error: if pick.is_none() { "no known option in the answer" } else { "" }
+    }
+}
+
+/// Asks once more after a short wait, and after a long one when the service says to slow down.
+priv fn ask_exam(q: Ask, open: Vec<u64>) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    let r = read_exam(q.send(), open)
+    for wait in [2000u64, 30000, 40000] {
+        if r.error.is_empty() { break }
+        let busy = r.error.contains("too many") || r.error.contains("429") || r.error.contains("rate")
+        std.sys.Clock.sleep(std.time.millis((if busy { std.num.max(wait, 20000) } else { 2000 }).to_i64()))
+        r = read_exam(q.send(), open)
+    }
+    r
+}
+
+/// What a set of choices is worth: 0 for picking at random and 100 for always picking the best.
+priv fn decision_score(quiz: Vec<Situation>, picks: Vec<Option<u64>>, which: Vec<u64>) -> f32 {
+    let got: f32 = 0.0
+    let best: f32 = 0.0
+    for i in which {
+        let chance = mean(quiz[i].values)
+        // No answer counts as a random one.
+        if picks[i] is .Some(p) { got += quiz[i].values[p] - chance }
+        best += quiz[i].values[quiz[i].best] - chance
+    }
+    if best <= 0.0 { 0.0 } else { got / best * 100.0 }
+}
+
+/// How far a score can move with other questions like these: the middle 95 of 100 redraws.
+priv fn score_range(quiz: Vec<Situation>, picks: Vec<Option<u64>>) -> (f32, f32) {
+    let rng = Rng.new(7)
+    let all: Vec<f32> = []
+    for _ in 0..1000u64 { all.push(decision_score(quiz, picks, [rng.below(quiz.len()) for _ in quiz])) }
+    all.sort()
+    (all[25], all[974])
+}
+
+/// How much closer a forecast is than always saying the average. 100 is perfect, 0 no better.
+priv fn forecast_score(truth: Vec<f32>, said: Vec<Option<f32>>) -> f32 {
+    let base = mean(truth)
+    let off: f32 = 0.0
+    let off_base: f32 = 0.0
+    for i in 0..truth.len() {
+        let guess = said[i] ?? base
+        off += (guess - truth[i]) * (guess - truth[i])
+        off_base += (base - truth[i]) * (base - truth[i])
+    }
+    if off_base <= 0.0 { 0.0 } else { (1.0 - off / off_base) * 100.0 }
+}
+
+priv fn at_share(sorted: Vec<f64>, share: f64) -> f64 { if sorted.is_empty() { 0.0 } else { sorted[std.num.min((sorted.len().to_f64() * share).to_u64(), sorted.len() - 1)] } }
+
+/// Goes up when the same seed gives other questions or other values.
+const QUIZ_VERSION: u64 = 1
+
+/// A quiz as a file, so every model gets the same one. The pictures go beside it.
+priv fn quiz_json(seed: u64, quiz: Vec<Situation>) -> str {
+    let ids: Vec<str> = ["\"${choice(i).id}\"" for i in 0..CHOICES]
+    let rows: Vec<str> = []
+    for i in 0..quiz.len() {
+        let q: view Situation = quiz[i]
+        let values: Vec<str> = [num(round_to(x, 1000.0)) for x in q.values]
+        rows.push("{\"id\":$i,\"text\":${quoted(q.text)},\"picture\":\"q$i.jpg\",\"open\":[${std.text.join(["$c" for c in q.open], ",")}],\"best\":${q.best},\"rules\":${q.rules},\"survive\":${num(q.survive)},\"kill\":${num(q.kill)},\"values\":[${std.text.join(values, ",")}]}")
+    }
+    "{\"version\":$QUIZ_VERSION,\"seed\":$seed,\"options\":[${std.text.join(ids, ",")}],\"situations\":[\n${std.text.join(rows, ",\n")}\n]}\n"
+}
+
+priv fn whole_list(v: std.json.Value, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if v.get_view(key) is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(x) && x.as_u64() is .Some(n) { out.push(n) } } }
+    out
+}
+
+/// Reads a saved quiz with its pictures. Empty when there's none, or when it was made for other options.
+priv fn load_quiz(dir: str, seed: u64, count: u64) -> Vec<Situation> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "quiz.json")) ?? ""
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return [] }
+    let .Some(all) = v.get_view("situations") else { return [] }
+    if whole_at(v, "version") != .Some(QUIZ_VERSION) || whole_at(v, "seed") != .Some(seed) || all.len() != count { return [] }
+    let out: Vec<Situation> = []
+    for i in 0..all.len() {
+        let .Some(q) = all.at_view(i) else { return [] }
+        let values: Vec<f32> = []
+        if q.get_view("values") is .Some(xs) { for j in 0..xs.len() { if xs.at_view(j) is .Some(x) && json_number(x) is .Some(n) { values.push(n) } } }
+        let open = whole_list(q, "open")
+        if open.is_empty() || open.len() != values.len() { return [] }
+        out.push(Situation {
+            text: text_at(q, "text") ?? "", picture: std.sys.Fs.read(std.path.join(dir, "q$i.jpg")) ?? [], open, values,
+            best: whole_at(q, "best") ?? 0, rules: whole_at(q, "rules") ?? 0, survive: number_at(q, "survive") ?? 0.0, kill: number_at(q, "kill") ?? 0.0
+        })
+    }
+    out
+}
+
+/// The good answers of an earlier run. The others will be asked again.
+priv fn load_answers(dir: str, quiz: Vec<Situation>) -> Vec<Option<Reply>> needs { std.sys.Fs } {
+    let out: Vec<Option<Reply>> = [Option<Reply>.None for _ in quiz]
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "answers.jsonl")) ?? ""
+    for line in raw.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { _ => continue }
+        let id = whole_at(v, "id") ?? out.len()
+        if id >= out.len() || text_at(v, "error") != .Some("") { continue }
+        let shares: Vec<f32> = []
+        if v.get_view("shares") is .Some(xs) { for j in 0..xs.len() { if xs.at_view(j) is .Some(x) && json_number(x) is .Some(n) { shares.push(n) } } }
+        out[id] = .Some(Reply {
+            pick: whole_at(v, "pick"), shares, survive: number_at(v, "survive"), kill: number_at(v, "kill"), round_trip_ms: whole_at(v, "round_trip_ms") ?? 0,
+            model_ms: (number_at(v, "model_ms") ?? 0.0).to_f64(), tokens: whole_at(v, "tokens") ?? 0, error: ""
+        })
+    }
+    out
+}
+
+pub fn run_exam(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let started = std.perf.now_ns()
+    let dir = if cfg.quiz_dir.is_empty() { cfg.out_dir.clone() } else { cfg.quiz_dir.clone() }
+    let quiz = load_quiz(dir, cfg.seed, cfg.questions)
+    if quiz.is_empty() {
+        quiz = make_quiz(cfg.seed, cfg.questions)
+        if quiz.is_empty() { fail std.sys.IoError { path: "quiz", kind: .Invalid } }
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..quiz.len() { save(std.path.join(dir, "q$i.jpg"), quiz[i].picture)? }
+        save(std.path.join(dir, "quiz.json"), quiz_json(cfg.seed, quiz))?
+        std.sys.Stdio.write_out("Made a quiz: every option of every situation played ${SCORE_PLAYS} times, in ${fixed64((std.perf.now_ns() - started).to_f64() / 1000000000.0, 1)}s\n")?
+    }
+    std.sys.Stdio.write_out("Quiz: ${quiz.len()} situations from seed ${cfg.seed}, in $dir\n")?
+
+    let rows: Vec<str> = []
+    std.sys.Stdio.write_out("\n${left("PLAYER", 34)} DECISION  (95% RANGE)   SURVIVE    KILL  MODEL MS P50/P95  FAILED\n")?
+    // Players that need no model show what a score means.
+    let (habit, name) = best_habit(quiz)
+    rows.push(report_exam(quiz, name, "", habit, [], 0)?)
+    rows.push(report_exam(quiz, "simple rules", "", [Option<u64>.Some(q.rules) for q in quiz], [], 0)?)
+    if !cfg.model_given { return save_exam(cfg, quiz, rows)? }
+
+    let provider: Provider = match cfg.provider { "gemini" => .Gemini, "systemone" => .SystemOne, _ => .OpenAi }
+    let asks: Vec<Ask> = []
+    for q in quiz {
+        let sees = cfg.input != "text"
+        let text = if cfg.input == "picture" { "This is my screen in a five-player shooter where everyone fights everyone. Enemies have red outlines. Top left is the minimap: I am the white dot with the yellow cone, enemies are red dots. Bottom left is my health and armor, bottom right my ammunition." } else { q.text.clone() }
+        asks.push(Ask {
+            agent: 0, endpoint: cfg.endpoint.clone(), kh_item: if cfg.kh_given { .Some(cfg.kh_item.clone()) } else { .None }, purpose: "fpsbench decision quiz",
+            timeout_secs: 900, body: exam_body(provider, cfg.model, text, q.open, if sees { picture_url(q.picture) } else { "" })
+        })
+    }
+    // In mixed order, so that a run that breaks off has answered a fair sample.
+    let old: Vec<Option<Reply>> = if cfg.resume { load_answers(cfg.out_dir, quiz) } else { [Option<Reply>.None for _ in quiz] }
+    let order: Vec<u64> = [i for i in 0..quiz.len() if old[i].is_none()]
+    let rng = Rng.new(cfg.seed)
+    for i in 1..order.len() { order.swap(i, rng.below(i + 1)) }
+    let fresh = std.tasks.for_n_bounded(order.len(), cfg.parallel) { i => ask_exam(asks[order[i]], quiz[order[i]].open) }
+    for i in 0..order.len() { old[order[i]] = .Some(fresh[i].clone()) }
+    let replies: Vec<Reply> = [r.clone() ?? Reply {} for r in old]
+    let picks: Vec<Option<u64>> = [r.pick for r in replies]
+    rows.push(report_exam(quiz, cfg.model, cfg.input, picks, replies, 1)?)
+    let log: Vec<str> = []
+    for i in 0..replies.len() {
+        let r: view Reply = replies[i]
+        let shares: Vec<str> = [num(x) for x in r.shares]
+        log.push("{\"id\":$i,\"pick\":${json_id(r.pick)},\"shares\":[${std.text.join(shares, ",")}],\"survive\":${json_share(r.survive)},\"kill\":${json_share(r.kill)},\"model_ms\":${num64(r.model_ms)},\"round_trip_ms\":${r.round_trip_ms},\"tokens\":${r.tokens},\"error\":${quoted(r.error)}}")
+    }
+    save(std.path.join(cfg.out_dir, "answers.jsonl"), "${std.text.join(log, "\n")}\n")?
+    for r in replies {
+        if !r.error.is_empty() {
+            std.sys.Stdio.write_out("First failure: ${r.error}\n")?
+            break
+        }
+    }
+    save_exam(cfg, quiz, rows)?
+}
+
+/// The best a player can do that always does one thing with an enemy in view and one without.
+/// A model has to beat this to show that it reads the situation.
+priv fn best_habit(quiz: Vec<Situation>) -> (Vec<Option<u64>>, str) {
+    let best: Vec<Option<u64>> = []
+    let best_name = ""
+    let best_score = std.f32.NEG_INFINITY
+    for seen in [0u64, 1, 2, 4] {
+        for unseen in [4u64, 5, 6, 8] {
+            let picks: Vec<Option<u64>> = []
+            for q in quiz {
+                let place: Option<u64> = .None
+                for i in 0..q.open.len() { if q.open[i] == (if q.open[0] == 0 { seen } else { unseen }) { place = .Some(i) } }
+                picks.push(place)
+            }
+            let score = decision_score(quiz, picks, [i for i in 0..quiz.len()])
+            if score > best_score {
+                best_score = score
+                best = move picks
+                best_name = "habit: ${choice(seen).id}, ${choice(unseen).id}"
+            }
+        }
+    }
+    (move best, move best_name)
+}
+
+priv fn json_share(x: Option<f32>) -> str { if x is .Some(v) { num(v) } else { "null" } }
+
+priv fn save_exam(cfg: Config, quiz: Vec<Situation>, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save(std.path.join(cfg.out_dir, "result.json"), "{\"version\":1,\"seed\":${cfg.seed},\"questions\":${quiz.len()},\"players\":[\n${std.text.join(rows, ",\n")}\n]}\n")?
+}
+
+/// Prints one player's line and answers it as JSON.
+priv fn report_exam(quiz: Vec<Situation>, name: str, input: str, picks: Vec<Option<u64>>, replies: Vec<Reply>, asked: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let score = decision_score(quiz, picks, [i for i in 0..quiz.len()])
+    let (lo, hi) = score_range(quiz, picks)
+    let label = if input.is_empty() { name.clone() } else { "$name ($input)" }
+    if asked == 0 {
+        std.sys.Stdio.write_out("${left(label, 34)} ${right(fixed(score, 1), 8)}  ${left("(${fixed(lo, 0)} to ${fixed(hi, 0)})", 14)}\n")?
+        return "{\"name\":${quoted(name)},\"decision\":${num(score)},\"low\":${num(lo)},\"high\":${num(hi)}}"
+    }
+    let survive = forecast_score([q.survive for q in quiz], [r.survive for r in replies])
+    let kill = forecast_score([q.kill for q in quiz], [r.kill for r in replies])
+    let times: Vec<f64> = []
+    let tokens: u64 = 0
+    let failed: u64 = 0
+    for r in replies {
+        if r.error.is_empty() { times.push(r.model_ms) } else { failed += 1 }
+        tokens += r.tokens
+    }
+    times.sort()
+    let (p50, p95) = (at_share(times, 0.5), at_share(times, 0.95))
+    std.sys.Stdio.write_out("${left(label, 34)} ${right(fixed(score, 1), 8)}  ${left("(${fixed(lo, 0)} to ${fixed(hi, 0)})", 14)} ${right(fixed(survive, 1), 7)} ${right(fixed(kill, 1), 7)}  ${left("${fixed64(p50, 0)} / ${fixed64(p95, 0)}", 17)} $failed of ${replies.len()}\n")?
+    "{\"name\":${quoted(name)},\"input\":\"$input\",\"decision\":${num(score)},\"low\":${num(lo)},\"high\":${num(hi)},\"survive\":${num(survive)},\"kill\":${num(kill)},\"p50_ms\":${num64(p50)},\"p95_ms\":${num64(p95)},\"tokens\":$tokens,\"failed\":$failed}"
+}

@@ -1,0 +1,224 @@
+namespace fpsbench
+
+/// A picture of one agent's view, and whether this tick needs it.
+priv struct View {
+    agent: u64
+    canvas: Canvas
+    jpeg: Vec<u8> = []
+    draw: bool = false
+    encode: bool = false
+}
+
+/// Draws the views that this tick needs, each on its own processor core.
+priv fn draw_views(r: Renderer, sim: Simulation, mut views: Vec<View>, last: Vec<Decision>, labels: Vec<str>) -> u64 needs { Libm, std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut views, 1) { _, mut part =>
+        if part[0].draw {
+            let id = part[0].agent
+            r.draw(sim, id, mut part[0].canvas, last.get_cloned(id), labels[id])
+            if part[0].encode { part[0].jpeg = part[0].canvas.jpeg(72) }
+        }
+    }
+    let n: u64 = 0
+    for v in views { if v.draw { n += 1 } }
+    n
+}
+
+/// A question goes in, an answer comes out, until there are no more questions.
+priv fn ask_models(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Process, std.sys.Clock } {
+    while true {
+        let q = asks.recv() catch { _ => return }
+        let _ = answers.send(q.send())
+    }
+}
+
+/// The live page's listener, or none when the page is off.
+priv fn open_live(cfg: Config) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(port) = cfg.stream_port else { return Vec.new_linear() }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let out: Vec<std.os.Fd> = Vec.new_linear()
+    out.push_linear(move fd)
+    out
+}
+
+pub fn run_match(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let sim = Simulation.new(cfg.num_agents, cfg.duration, cfg.tick_rate, cfg.seed)
+    sim.preset = cfg.preset
+    sim.abilities_enabled = cfg.abilities
+    if cfg.weapon is .Some(kind) { sim.force_weapon(kind) }
+    let players: Vec<Player> = [build_player(cfg, i) for i in 0..sim.agents.len()]
+    // The Rust version clears the coach's log, and only adds to the vision trace.
+    for p in players { if p.controller is .Brain(b) { let _ = try std.sys.Fs.remove(b.log) } }
+
+    let listeners = open_live(cfg)?
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+    let clients: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    let live = std.sync.Mutex.new(Live.new(sim))
+    let result: Result<bool, std.sys.IoError> = scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for p in players { if p.controller is .Brain(_) | .Vision(_) { workers.push_linear(fork { ask_models(asks, answers) }) } }
+        if listeners.len() > 0 {
+            let port = std.sys.Net.local_port(listeners[0]) ?? 0
+            let _ = try std.sys.Stdio.write_out("Spectator stream listening on http://127.0.0.1:$port\n")
+            workers.push_linear(fork { accept_all(listeners, clients) })
+            for _ in 0..WEB_WORKERS { workers.push_linear(fork { serve_clients(clients, live) }) }
+        }
+        let done = try play(cfg, mut sim, mut players, asks, answers, live)
+        // The web workers and a model that's still thinking would hold the program open.
+        if cfg.stream_port.is_some() || done is .Ok(open) && open {
+            if done is .Err(e) { std.sys.Stdio.eprintln("fatal: $e") }
+            std.sys.Process.exit(if done.is_ok() { 0 } else { 1 })
+        }
+        std.sync.Channel.close(asks)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        done
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.close_drain(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+    listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let _ = std.sync.Mutex.into_inner(move live)
+    if result is .Err(e) { fail e.clone() }
+}
+
+/// Plays the match and reports it. Answers whether a model is still thinking.
+priv fn play(cfg: Config, mut sim: Simulation, mut players: Vec<Player>, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
+    let n = sim.agents.len()
+    let renderer = Renderer.new(sim.map)
+    let labels: Vec<str> = [p.label.clone() for p in players]
+    let streaming = cfg.stream_port.is_some()
+    for p in players { p.show_model(mut sim.agents[p.id]) }
+
+    // Each of these holds one, or none.
+    let replay: Vec<Replay> = []
+    let recorder: Vec<Recorder> = []
+    let cast: Vec<Log> = []
+    if cfg.replay { replay.push(Replay.new(sim, labels, cfg.tick_rate, cfg.seed)) }
+    if !cfg.no_record { recorder.push(Recorder.create(cfg.out_dir, n)?) }
+    let cast_path = std.path.join(cfg.out_dir, "broadcast.mjpeg")
+    if cfg.broadcast && !cfg.no_record { cast.push(Log.create(cast_path)?) }
+    let replay_path = std.path.join(cfg.out_dir, "replay.json")
+
+    let (w, h) = if cfg.broadcast { (TILE_W, TILE_H) } else { (cfg.width, cfg.height) }
+    let views: Vec<View> = [View { agent: i, canvas: Canvas.new(w, h) } for i in 0..n]
+    let director = Director {}
+    // The featured view comes after the agents' own.
+    if cfg.broadcast { views.push(View { agent: 0, canvas: Canvas.new(MAIN_W, MAIN_H), draw: true }) }
+    let screen = if cfg.broadcast { Canvas.new(CAST_W, CAST_H) } else { Canvas.new(0, 0) }
+
+    let stride: u64 = if cfg.record_fps == 0 { 0 } else { std.num.max(cfg.tick_rate / cfg.record_fps, 1).to_u64() }
+    let middle = std.num.max((cfg.duration * cfg.tick_rate.to_f32()).ceil().to_u64() / 2, 2)
+    let pace: f32 = cfg.pace ?? (if cfg.controller is "two-brain" | "two-brain-http" { 2.0 } else { 0.0 })
+    let rendered: u64 = 0
+    let cast_frames: u64 = 0
+    let last: Vec<Decision> = []
+    let actions: Vec<AgentAction> = []
+    let started = std.perf.now_ns()
+
+    while !sim.is_finished() {
+        let tick_started = std.perf.now_ns()
+        while answers.try_recv() is .Ok(a) { std.sys.Stdio.write_out(players[a.agent].receive(sim, a, asks))? }
+
+        let recording = !cfg.no_record && stride > 0 && sim.tick % stride == 0
+        let first_sample = !cfg.no_record && sim.tick == 1
+        let middle_sample = !cfg.no_record && sim.tick == middle
+        for i in 0..n {
+            views[i].encode = recording || streaming || players[i].wants_frame()
+            views[i].draw = views[i].encode || first_sample || middle_sample || cfg.broadcast
+        }
+        if cfg.broadcast { views[n].agent = director.featured }
+        rendered += draw_views(renderer, sim, mut views, last, labels)
+        if cfg.broadcast {
+            let tiles: Vec<Canvas> = []
+            for v in mut views { tiles.push(move std.mem.replace(mut v.canvas, Canvas.new(0, 0))) }
+            compose(mut screen, sim, director.featured, tiles[n], tiles, last, labels)
+            for i in 0..n + 1 { views[i].canvas = move std.mem.replace(mut tiles[i], Canvas.new(0, 0)) }
+            for c in mut cast {
+                c.write(screen.jpeg(92))?
+                cast_frames += 1
+            }
+        }
+
+        last.clear()
+        actions.clear()
+        for i in 0..n {
+            let (act, d) = players[i].step(sim, views[i].jpeg, asks)
+            for r in mut recorder { r.decision(d, labels[i], act)? }
+            actions.push(move act)
+            last.push(d)
+        }
+        let kills = sim.step(actions)
+        for p in players { p.show_model(mut sim.agents[p.id]) }
+
+        for r in mut replay {
+            r.record(sim, last, kills)
+            // The final write reports a problem. These only keep a viewer up to date.
+            if sim.tick == 1 || sim.tick % 15 == 0 { let _ = try r.write(sim, replay_path) }
+        }
+        if cfg.broadcast { director.update(sim, kills) }
+        for r in mut recorder {
+            r.tick(sim, kills)?
+            for i in 0..n {
+                if recording { r.frame(sim, i, views[i].jpeg)? }
+                if first_sample { r.sample("spawn", i, sim.tick, views[i].canvas)? }
+            }
+            if middle_sample { for i in 0..2u64 { r.sample("mid", i, sim.tick, views[i].canvas)? } }
+            for k in kills {
+                renderer.draw(sim, k.killer, mut views[k.killer].canvas, .Some(last[k.killer]), labels[k.killer])
+                rendered += 1
+            }
+            for k in kills { r.sample(if k.headshot { "headshot" } else { "kill" }, k.killer, sim.tick, views[k.killer].canvas)? }
+        }
+        if streaming { show_live(sim, players, views, rendered, started, live) }
+        if pace > 0.0 {
+            let target = (sim.dt / pace).to_f64() * 1000000000.0
+            let spent = std.perf.now_ns() - tick_started
+            if target.to_u64() > spent { std.sys.Clock.sleep(std.time.nanos(target.to_u64() - spent)) }
+        }
+    }
+
+    while players.view_of().any({ p => p.waits_at_end() }) {
+        let a = answers.recv() catch { _ => break }
+        std.sys.Stdio.write_out(players[a.agent].receive(sim, a, asks))?
+    }
+    for p in players { p.show_model(mut sim.agents[p.id]) }
+    if streaming { show_live(sim, players, views, rendered, started, live) }
+    live.with { mut l => l.finish() }
+    for r in replay {
+        r.write(sim, replay_path)?
+        std.sys.Stdio.write_out("Saved playable replay to $replay_path\n")?
+    }
+    for r in mut recorder { r.finish()? }
+    let wall_secs = ((std.perf.now_ns() - started).to_f64() / 1000000000.0).max(0.000001)
+    let summary = Summary { wall_secs, rendered, controllers: labels.clone(), brains: brain_views(players), samples: [], streams: [] }
+    for r in recorder {
+        summary.samples = r.samples.clone()
+        summary.streams = r.stream_paths.clone()
+    }
+    save(std.path.join(cfg.out_dir, "match_summary.json"), summary.json(cfg, sim))?
+    let text = summary.report(cfg, sim, players, last)
+    if !cfg.no_record { text.push("Decision telemetry: ${std.path.join(cfg.out_dir, "decisions.jsonl")}\n") }
+    for c in mut cast {
+        c.flush()?
+        let script = std.path.join(cfg.out_dir, "encode_on_hcserver.sh")
+        save(script, encode_script(cfg.tick_rate, cast_frames))?
+        text.push("Broadcast 1920x1080 @ ${cfg.tick_rate}fps: $cast_frames frames (${fixed64(cast_frames.to_f64() / cfg.tick_rate.to_f64(), 1)}s) -> $cast_path\nEncode on hcserver: bash $script\n")
+    }
+    if !summary.samples.is_empty() { text.push("\nSaved ${summary.samples.len()} sample POV PNGs under ${cfg.out_dir}/samples/\nSaved 5-POV MJPEG streams under ${cfg.out_dir}/pov/\n") }
+    std.sys.Stdio.write_out(text)?
+    players.view_of().any({ p => p.waiting() })
+}
+
+priv fn brain_views(players: Vec<Player>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in players { if p.controller is .Brain(b) { out.push(b.json()) } }
+    out
+}
+
+priv fn show_live(sim: Simulation, players: Vec<Player>, views: Vec<View>, rendered: u64, started: u64, live: std.sync.Mutex<Live>) {
+    let secs = ((std.perf.now_ns() - started).to_f64() / 1000000000.0).max(0.000001)
+    let state = live_state(sim, rendered.to_f64() / secs, brain_views(players))
+    let pictures: Vec<Vec<u8>> = [v.jpeg.clone() for v in views]
+    live.with { mut l => l.publish(state, pictures.slice(0, sim.agents.len())) }
+}

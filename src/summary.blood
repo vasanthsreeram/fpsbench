@@ -1,0 +1,86 @@
+namespace fpsbench
+
+/// Everything a finished match reports.
+pub struct Summary {
+    pub wall_secs: f64
+    pub rendered: u64
+    pub controllers: Vec<str>
+    /// Each two-brain agent as JSON.
+    pub brains: Vec<str>
+    pub samples: Vec<str>
+    pub streams: Vec<str>
+}
+
+/// One row of the scoreboard as JSON, in the order the Rust version writes it.
+pub fn score_row(sim: Simulation, id: u64) -> str {
+    let a: view AgentState = sim.agents[id]
+    let s = a.stats
+    let who = "{\"id\":$id,\"name\":\"${agent_name(id)}\",\"role\":\"${agent_role(id)}\",\"model_label\":${quoted(a.model_label)},\"model_id\":${quoted(a.model_id)},\"primary_rgb\":${json_rgb(a.look.primary)}"
+    let score = "\"kills\":${s.kills},\"deaths\":${s.deaths},\"headshots\":${s.headshots},\"shots_fired\":${s.shots_fired},\"hits\":${s.hits},\"damage_dealt\":${num(s.damage_dealt)},\"abilities_used\":${s.abilities_used}"
+    let cost = "\"prompt_tokens\":${s.prompt_tokens},\"completion_tokens\":${s.completion_tokens},\"total_tokens\":${s.total_tokens},\"cost_usd\":${num64(s.cost_usd)},\"avg_latency_ms\":${s.avg_latency_ms}"
+    let state = "\"alive\":${a.alive},\"grounded\":${a.grounded},\"pos\":${json_vec(a.pos)},\"yaw\":${num(a.yaw)},\"pitch\":${num(a.pitch)},\"hp\":${num(a.hp)},\"armor\":${num(a.armor)},\"weapon\":\"${a.weapon.kind.id()}\",\"zone\":\"${zone_at(a.pos.x, a.pos.z).id()}\"}"
+    "$who,$score,$cost,$state"
+}
+
+priv fn strings(xs: Vec<str>) -> str {
+    let out: Vec<str> = [quoted(x) for x in xs]
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn totals(sim: Simulation) -> (u32, u32, f32) {
+    let kills: u32 = 0
+    let headshots: u32 = 0
+    for a in sim.agents {
+        kills += a.stats.kills
+        headshots += a.stats.headshots
+    }
+    (kills, headshots, if kills > 0 { headshots.to_f32() / kills.to_f32() * 100.0 } else { 0.0 })
+}
+
+pub fn Summary.json(r: Summary, cfg: Config, sim: Simulation) -> str {
+    let (kills, headshots, pct) = totals(sim)
+    let ids = sim.ranking()
+    let rows: Vec<str> = [score_row(sim, id) for id in ids]
+    let per_sec = r.rendered.to_f64() / r.wall_secs
+    let per_sec_all = r.rendered.to_f64() / sim.agents.len().to_f64() / r.wall_secs
+    let time = "{\"duration_secs\":${num(cfg.duration)},\"simulated_secs\":${num(sim.time)},\"ticks\":${sim.tick},\"wall_secs\":${num64(r.wall_secs)},\"sim_ticks_per_sec\":${num64(sim.tick.to_f64() / r.wall_secs)}"
+    let frames = "\"rendered_pov_frames\":${r.rendered},\"effective_pov_fps\":${num64(per_sec)},\"effective_5pov_fps\":${num64(per_sec_all)},\"resolution\":[${cfg.width},${cfg.height}]"
+    let result = "\"winner\":\"${agent_name(ids[0])}\",\"total_kills\":$kills,\"total_headshots\":$headshots,\"headshot_pct\":${num(pct)},\"controllers\":${strings(r.controllers)},\"scoreboard\":[${std.text.join(rows, ",")}]"
+    let brains = if r.brains.is_empty() { "" } else { ",\"two_brain\":[${std.text.join(r.brains, ",")}]" }
+    let compact = "$time,$frames,$result,\"sample_images\":${strings(r.samples)},\"pov_streams\":${strings(r.streams)}$brains}"
+    std.json.format_pretty(compact) ?? compact
+}
+
+priv fn left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn right(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// The tables a finished match prints.
+pub fn Summary.report(r: Summary, cfg: Config, sim: Simulation, players: Vec<Player>, last: Vec<Decision>) -> str {
+    let (kills, headshots, pct) = totals(sim)
+    let ids = sim.ranking()
+    let per_sec = r.rendered.to_f64() / r.wall_secs
+    let out = "=== FPSBENCH MATCH COMPLETE ===\n"
+    out.push("Simulated ${fixed(sim.time, 1)}s (${sim.tick} ticks) in ${fixed64(r.wall_secs, 3)}s wall | ${fixed64(per_sec, 1)} POV FPS (${fixed64(r.rendered.to_f64() / sim.agents.len().to_f64() / r.wall_secs, 1)} full 5-POV FPS) | ${cfg.width}x${cfg.height}\n")
+    out.push("Total Kills: $kills | Headshots: $headshots (${fixed(pct, 1)}%) | Winner: ${agent_name(ids[0])}\n\n")
+    out.push("AGENT    ROLE       KILLS DEATH    HS  SHOTS   HITS     DMG  ABIL\n")
+    for id in ids {
+        let s = sim.agents[id].stats
+        out.push("${left(agent_name(id), 8)} ${left(agent_role(id), 10)} ${right("${s.kills}", 5)} ${right("${s.deaths}", 5)} ${right("${s.headshots}", 5)} ${right("${s.shots_fired}", 6)} ${right("${s.hits}", 6)} ${right(fixed(s.damage_dealt, 0), 7)} ${right("${s.abilities_used}", 5)}\n")
+    }
+    for p in players { if p.controller is .Brain(b) { out.push(b.report()) } }
+    out.push("\nAGENT    MODEL      DECISIONS MEAN_LAT_US   INTENT\n")
+    for p in players {
+        out.push("${left(agent_name(p.id), 8)} ${left(p.label, 10)} ${right("${p.decisions}", 9)} ${right("${p.mean_latency_us()}", 11)} ${right(last[p.id].intent.label(), 8)}\n")
+    }
+    out
+}

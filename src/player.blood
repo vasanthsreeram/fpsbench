@@ -1,0 +1,139 @@
+namespace fpsbench
+
+/// Who plays an agent.
+pub enum Controller {
+    Bot(Bot)
+    Brain(Brain)
+    Vision(Vision)
+    /// Its controller is out for a decision.
+    Busy
+}
+
+/// One agent's controller and what it has decided so far.
+pub struct Player {
+    pub id: u64
+    pub label: str
+    pub controller: Controller
+    pub decisions: u64 = 0
+    pub total_latency_us: u64 = 0
+}
+
+pub fn Player.new(id: u64, move controller: Controller) -> Player {
+    let label = match controller { .Bot(_) => "bot", .Brain(b) => b.label(), .Vision(v) => v.label(), .Busy => "" }
+    Player { id, label, controller }
+}
+
+pub fn Player.mean_latency_us(p: Player) -> u64 { if p.decisions == 0 { 0 } else { p.total_latency_us / p.decisions } }
+
+/// Whether it plays from a picture.
+pub fn Player.wants_frame(p: Player) -> bool { match p.controller { .Brain(b) => b.wants_frame(), .Vision(_) => true, _ => false } }
+
+/// Whether a worker has a question of it.
+pub fn Player.waiting(p: Player) -> bool { match p.controller { .Brain(b) => b.waiting(), .Vision(v) => v.waiting, _ => false } }
+
+/// Whether the match waits for its last answers before it reports.
+pub fn Player.waits_at_end(p: Player) -> bool { p.controller is .Brain(b) && b.waiting() }
+
+/// Asks the controller for its next action and times it.
+pub fn Player.step(mut p: Player, sim: Simulation, jpeg: [u8], asks: std.sync.Channel<Ask>) -> (AgentAction, Decision) needs { Libm, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    let act = AgentAction {}
+    match move std.mem.replace(mut p.controller, Controller.Busy) {
+        .Bot(b) => {
+            act = b.decide(sim, p.id)
+            p.controller = .Bot(move b)
+        },
+        .Brain(b) => {
+            act = b.decide(sim, jpeg, asks)
+            p.controller = .Brain(move b)
+        },
+        .Vision(v) => {
+            act = v.decide(sim, jpeg, asks)
+            p.controller = .Vision(move v)
+        },
+        .Busy => {},
+    }
+    let latency_us = (std.perf.now_ns() - started) / 1000
+    p.decisions += 1
+    p.total_latency_us += latency_us
+    let d = describe(sim, p.id, act, latency_us)
+    (move act, d)
+}
+
+/// Hands over a worker's answer. Answers what to print.
+pub fn Player.receive(mut p: Player, sim: Simulation, a: Answer, asks: std.sync.Channel<Ask>) -> str needs { std.sys.Fs } {
+    let said = ""
+    match move std.mem.replace(mut p.controller, Controller.Busy) {
+        .Brain(b) => {
+            said = b.receive(a, asks)
+            p.controller = .Brain(move b)
+        },
+        .Vision(v) => {
+            v.receive(sim, a)
+            p.controller = .Vision(move v)
+        },
+        other => p.controller = move other,
+    }
+    said
+}
+
+/// Copies the model's name and use to the scoreboard.
+pub fn Player.show_model(p: Player, mut a: AgentState) {
+    match p.controller {
+        .Brain(b) => {
+            let u = b.stats.usage
+            a.model_id = b.model()
+            a.model_label = pretty_model(a.model_id)
+            a.stats.prompt_tokens = u.prompt
+            a.stats.completion_tokens = u.completion
+            a.stats.total_tokens = u.total
+            a.stats.cost_usd = u.cost
+            a.stats.avg_latency_ms = b.stats.average_ms()
+        },
+        .Vision(v) => {
+            a.model_id = v.model.clone()
+            a.model_label = v.model.clone()
+            a.stats.avg_latency_ms = v.average_ms()
+        },
+        _ => {},
+    }
+}
+
+@overflow(wrap)
+priv fn seed_for(seed: u64, id: u64) -> u64 { seed + (id + 1) * 7919 }
+
+priv fn make_brain(cfg: Config, id: u64, move coach: Coach) -> Controller {
+    let name = if id == 0 { "s2_reconfigs.jsonl" } else { "s2_reconfigs_agent_$id.jsonl" }
+    .Brain(Brain.new(id, seed_for(cfg.seed, id), id * 4 % 20, move coach, cfg.s2_interval, cfg.s2_cooldown, cfg.memory_frames, std.path.join(cfg.out_dir, name)))
+}
+
+priv fn coached(cfg: Config, model: str, keyed: bool) -> Coach {
+    Coach.Model { endpoint: cfg.endpoint.clone(), model: model.clone(), kh_item: if keyed { .Some(cfg.kh_item.clone()) } else { .None }, vision: cfg.s2_vision }
+}
+
+/// The controller that the options ask for. Kinds that name no other agents leave those to bots.
+pub fn build_player(cfg: Config, id: u64) -> Player {
+    let kind = cfg.controller.clone()
+    if id < cfg.s2_models.len() {
+        let model = cfg.s2_models[id].clone()
+        let low = std.text.ascii_lower_str(model)
+        if low is "static-s1" | "bot" { kind = low.clone() } else { return Player.new(id, make_brain(cfg, id, coached(cfg, model, true))) }
+        if low == "static-s1" { return Player.new(id, make_brain(cfg, id, .Off)) }
+    }
+    let first = id == 0
+    match kind {
+        "vision-kh" => return seeing(cfg, id, .Keyholder(cfg.kh_item.clone())),
+        "vision-http" => return seeing(cfg, id, .Http),
+        "agy" => return seeing(cfg, id, .Agy),
+        "mixed-vision-kh" if first => return seeing(cfg, id, .Keyholder(cfg.kh_item.clone())),
+        "mixed-vision-http" if first => return seeing(cfg, id, .Http),
+        "mixed-agy" if first => return seeing(cfg, id, .Agy),
+        "static-s1" if first => return Player.new(id, make_brain(cfg, id, .Off)),
+        "two-brain" if first => return Player.new(id, make_brain(cfg, id, coached(cfg, cfg.s2_model, true))),
+        "two-brain-http" if first => return Player.new(id, make_brain(cfg, id, coached(cfg, cfg.s2_model, false))),
+        _ => {},
+    }
+    Player.new(id, .Bot(Bot.new(seed_for(cfg.seed, id), id * 4 % 20, cfg.preset == .Accessible)))
+}
+
+priv fn seeing(cfg: Config, id: u64, move route: VisionRoute) -> Player { Player.new(id, .Vision(Vision.new(cfg, id, route))) }

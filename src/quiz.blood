@@ -1,0 +1,295 @@
+namespace fpsbench
+
+// The decision quiz. It freezes moments from bot matches and plays every option out many times, so
+// the engine itself knows how good each choice is. Nobody labels anything, and each seed gives new
+// questions that no model can have seen.
+
+/// Something a player can commit to for a second.
+priv struct Choice { id: str, text: str, plan: Plan }
+
+pub const CHOICES: u64 = 9
+
+pub fn choice(i: u64) -> Choice {
+    let make = Plan { track: .Enemy, move_mode: .Advance, engage: true, reload: false }
+    match i {
+        0 => Choice { id: "fight_moving", text: "Shoot at the closest enemy in view while sidestepping. I'm harder to hit, but my shots spread by how much my gun suffers from moving.", plan: make },
+        1 => Choice { id: "fight_still", text: "Stand still and shoot at the closest enemy in view. My shots are accurate, but I'm easier to hit.", plan: Plan { move_mode: .Hold, ..make } },
+        2 => Choice { id: "back_off", text: "Walk backwards away from the closest enemy in view while shooting at it.", plan: Plan { move_mode: .Back, ..make } },
+        3 => Choice { id: "chase", text: "Run to where I last saw an enemy, without shooting on the way.", plan: Plan { track: .LastSeen, ..make } },
+        4 => Choice { id: "run_on", text: "Run towards the nearest enemy on the minimap, or along my route if it shows none, without shooting on the way.", plan: Plan { track: .Route, ..make } },
+        5 => Choice { id: "turn_left", text: "Stand still and turn left by a quarter circle.", plan: Plan { track: .ScanLeft, move_mode: .Hold, ..make } },
+        6 => Choice { id: "turn_right", text: "Stand still and turn right by a quarter circle.", plan: Plan { track: .ScanRight, move_mode: .Hold, ..make } },
+        7 => Choice { id: "reload", text: "Stand still and reload now. I can't shoot until it's done.", plan: Plan { track: .Hold, move_mode: .Hold, engage: false, reload: true } },
+        _ => Choice { id: "wait", text: "Stand still and keep my aim where it is, ready for someone to come into view.", plan: Plan { track: .Hold, move_mode: .Hold, ..make } },
+    }
+}
+
+/// The choices that make sense at a moment.
+priv fn open_choices(at: Moment) -> Vec<u64> {
+    let me: view AgentState = at.sim.agents[at.id]
+    let out: Vec<u64> = []
+    if at.sim.nearest_visible(at.id).is_some() { out = [0, 1, 2, 4] } else {
+        if at.memory.seen is .Some(p) && at.sim.time - p.time < 10.0 { out.push(3) }
+        for c in [4u64, 5, 6, 8] { out.push(c) }
+    }
+    if !me.weapon.is_reloading() && me.weapon.ammo < me.weapon.kind.spec().mag_size { out.push(7) }
+    out
+}
+
+/// How long a choice lasts, and how long after it the match is followed, in ticks of a 30th second.
+const COMMIT: u64 = 30
+const HORIZON: u64 = 150
+/// Turning at 180 degrees a second, this many ticks make a quarter circle.
+const QUARTER_TURN: u64 = 15
+const TICK_RATE: u32 = 30
+/// Plays per option to find the questions, and fresh ones to score them.
+const SCOUT_PLAYS: u64 = 24
+const SCORE_PLAYS: u64 = 64
+
+/// A frozen match, seen by one player.
+priv struct Moment { sim: Simulation, bots: Vec<Bot>, id: u64, memory: Memory, seed: u64 }
+
+/// What came out of playing a moment on, averaged.
+@derive(Copy)
+priv struct Outcome { value: f32 = 0.0, survived: f32 = 0.0, killed: f32 = 0.0 }
+
+pub struct Situation {
+    pub text: str
+    pub picture: Vec<u8>
+    /// The choices it offers.
+    pub open: Vec<u64>
+    /// How good each of them is: kills minus deaths, and damage at half weight.
+    pub values: Vec<f32>
+    /// The place in `open` of the choice that scouting found best, before the scoring plays.
+    pub best: u64
+    /// The choice of the simple rules, as its place in `open`.
+    pub rules: u64
+    pub survive: f32
+    pub kill: f32
+}
+
+/// The reference player: fights what it sees, then chases, then looks for whoever hits it, then hunts.
+priv fn rules(sim: Simulation, id: u64, m: Memory) -> u64 {
+    let me: view AgentState = sim.agents[id]
+    if sim.nearest_visible(id) is .Some(t) { return if me.pos.dist(sim.agents[t].pos) > 9.0 { 1 } else { 0 } }
+    if me.weapon.ammo <= 5 && !me.weapon.is_reloading() { return 7 }
+    if m.damage_taken > 0.0 { return 6 }
+    if m.seen is .Some(p) && sim.time - p.time < 6.0 { return 3 }
+    4
+}
+
+/// Moves everyone the player can't know about to a random place out of its view. So a choice is
+/// only as good as it is for all the matches that look the same to the player.
+priv fn shuffle_hidden(mut sim: Simulation, mut bots: Vec<Bot>, at: Moment, mut rng: Rng) {
+    let me = at.id
+    // The enemy it saw last stays where it is.
+    let known: Option<u64> = .None
+    if at.memory.seen is .Some(p) && sim.time - p.time < 6.0 {
+        let near = std.f32.INFINITY
+        for o in at.sim.agents {
+            let d = o.pos.dist(p.pos)
+            if o.id != me && o.alive && d < near {
+                near = d
+                known = .Some(o.id)
+            }
+        }
+    }
+    for i in 0..bots.len() {
+        if i == me || !sim.agents[i].alive || known == .Some(i) || at.sim.is_revealed(me, i) { continue }
+        for _ in 0..12 {
+            let w = rng.below(sim.map.waypoints.len())
+            let to = sim.map.waypoints[w].pos
+            if sim.map.has_line_of_sight(sim.agents[me].eye(), vec3(to.x, 1.5, to.z)) { continue }
+            sim.agents[i].pos = to
+            sim.agents[i].vel = ZERO
+            sim.agents[i].yaw = rng.range(-PI, PI)
+            bots[i].target_wp = w
+            break
+        }
+    }
+}
+
+priv fn play_on(at: Moment, first: Option<u64>, seed: u64) -> Outcome needs { Libm } {
+    let sim = at.sim.clone()
+    sim.rng = Rng.new(seed)
+    let bots = at.bots.clone()
+    for i in 0..bots.len() { bots[i].rng = Rng.new(seed_for(seed, i)) }
+    let luck = Rng.new(seed_for(seed, 77))
+    shuffle_hidden(mut sim, mut bots, at, mut luck)
+    let memory = at.memory.clone()
+    let steering = Steering {}
+    let me = at.id
+    let before = sim.agents[me].stats
+    let health = sim.agents[me].hp + sim.agents[me].armor
+    let actions: Vec<AgentAction> = []
+    let died = false
+    for t in 0..HORIZON {
+        memory.update(sim, me)
+        let now = if t < COMMIT { first ?? rules(sim, me, memory) } else { rules(sim, me, memory) }
+        steering.set(choice(now).plan)
+        actions.clear()
+        for i in 0..bots.len() { actions.push(if i == me { steering.step(sim, me, memory.seen) } else { bots[i].decide(sim, i) }) }
+        if (now == 5 || now == 6) && t >= QUARTER_TURN && t < COMMIT { actions[me].yaw_delta = 0.0 }
+        // Steering reloads only with nobody in view, but a player may choose to.
+        if now == 7 { actions[me].reload = true }
+        let _ = sim.step(actions)
+        if !sim.agents[me].alive {
+            died = true
+            break
+        }
+    }
+    let after = sim.agents[me].stats
+    let kills = (after.kills - before.kills).to_f32()
+    let dealt = (after.damage_dealt - before.damage_dealt) / 150.0
+    let left = if died { 0.0 } else { sim.agents[me].hp + sim.agents[me].armor }
+    let taken = (health - left).max(0.0) / 150.0
+    Outcome { value: kills - (if died { 1.0 } else { 0.0 }) + 0.5 * (dealt - taken), survived: if died { 0.0 } else { 1.0 }, killed: if kills > 0.0 { 1.0 } else { 0.0 } }
+}
+
+/// The average of many plays. Every option gets the same luck, which makes them easier to compare.
+priv fn average(at: Moment, first: Option<u64>, from_: u64, plays: u64) -> Outcome needs { Libm } {
+    let sum = Outcome {}
+    for i in 0..plays {
+        let o = play_on(at, first, seed_for(at.seed, from_ + i))
+        sum = Outcome { value: sum.value + o.value, survived: sum.survived + o.survived, killed: sum.killed + o.killed }
+    }
+    let n = plays.to_f32()
+    Outcome { value: sum.value / n, survived: sum.survived / n, killed: sum.killed / n }
+}
+
+/// What a player knows about its gun. The numbers come from the weapon table.
+priv fn gun_text_for(k: WeaponKind) -> str {
+    let g = k.spec()
+    let spread = if g.move_spread_deg > 4.5 { "hopeless while moving" } else if g.move_spread_deg > 2.6 { "inaccurate while moving" } else if g.move_spread_deg > 2.0 { "less accurate while moving" } else { "still accurate while moving" }
+    "My gun does ${fixed(g.body_damage, 0)} damage to the body and ${fixed(g.headshot_damage, 0)} to the head, fires ${fixed(1.0 / g.fire_interval, 1)} times a second, reloads in ${fixed(g.reload_time, 1)} seconds and is $spread."
+}
+
+priv fn side_text(deg: f32) -> str {
+    if deg.abs() < 6.0 { return "straight ahead" }
+    if deg.abs() > 150.0 { return "behind me" }
+    "${fixed(deg.abs(), 0)} degrees to the ${if deg > 0.0 { "right" } else { "left" }}"
+}
+
+/// What the player knows at a moment, in plain words. Only what its own screen could show.
+priv fn tell(at: Moment) -> str needs { Libm } {
+    let sim: view Simulation = at.sim
+    let me: view AgentState = sim.agents[at.id]
+    let out = "I am a player in a five-player shooter where everyone fights everyone. Health ${fixed(me.hp, 0)} of 100, armor ${fixed(me.armor, 0)} of 50. ${gun_text_for(me.weapon.kind)} It has ${me.weapon.ammo} of ${me.weapon.kind.spec().mag_size} bullets${if me.weapon.is_reloading() { " and is reloading" } else { "" }}."
+    let seen: u64 = 0
+    for o in sim.agents {
+        if o.id == at.id || !sim.can_see(at.id, o.id) { continue }
+        seen += 1
+        let facing = bearing(o, me.pos).abs() < 25.0
+        out.push(" In view: an enemy ${fixed(me.pos.dist(o.pos), 0)} m away, ${side_text(bearing(me, o.pos))}, ${if facing { "facing me" } else { "looking elsewhere" }}.")
+    }
+    if seen == 0 { out.push(" No enemy is in view.") }
+    for o in sim.agents {
+        if o.id == at.id || sim.can_see(at.id, o.id) || !sim.is_revealed(at.id, o.id) { continue }
+        out.push(" On the minimap: an enemy that just fired, ${fixed(me.pos.dist(o.pos), 0)} m away behind walls, ${side_text(bearing(me, o.pos))}.")
+    }
+    if seen == 0 {
+        if at.memory.seen is .Some(p) && sim.time - p.time < 10.0 { out.push(" I last saw an enemy ${fixed(sim.time - p.time, 1)} seconds ago, at a place ${fixed(me.pos.dist(p.pos), 0)} m away, ${side_text(bearing(me, p.pos))}.") }
+        if at.memory.damage_taken > 0.0 { out.push(" I was just hit by someone I can't see.") }
+    }
+    let ahead = me.pos.add(forward_xz_from_yaw(me.yaw).scale(1.4))
+    if sim.map.collides(ahead.x, ahead.z, me.pos.y, 0.45) { out.push(" A wall is right in front of me.") }
+    out
+}
+
+/// Collects a moment every second and a half, from the view of a different player each time.
+priv fn collect(seed: u64, count: u64) -> Vec<Moment> needs { Libm } {
+    let out: Vec<Moment> = []
+    let round: u64 = 0
+    while out.len() < count {
+        let s = seed_for(seed, round * 101)
+        round += 1
+        let sim = Simulation.new(5, 1000000.0, TICK_RATE, s)
+        let luck = Rng.new(seed_for(s, 5))
+        let guns: [WeaponKind; 5] = [.Vandal, .Phantom, .Operator, .Sheriff, .Spectre]
+        for a in mut sim.agents { a.weapon = WeaponState.new(guns[luck.below(5)]) }
+        let bots: Vec<Bot> = [Bot.new(seed_for(s, i), i * 4 % 20) for i in 0..5u64]
+        let memories: Vec<Memory> = [Memory {} for _ in 0..5u64]
+        for t in 0..1800u64 {
+            let actions: Vec<AgentAction> = []
+            for i in 0..5u64 {
+                memories[i].update(sim, i)
+                actions.push(bots[i].decide(sim, i))
+            }
+            let id = t / 45 % 5
+            if t > 90 && t % 45 == 0 && sim.agents[id].alive && sim.agents[id].spawn_shield <= 0.0 && out.len() < count {
+                out.push(Moment { sim: sim.clone(), bots: bots.clone(), id, memory: memories[id].clone(), seed: seed_for(s, t) })
+            }
+            let _ = sim.step(actions)
+        }
+    }
+    out
+}
+
+priv fn mean(xs: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for x in xs { sum += x }
+    sum / std.num.max(xs.len(), 1).to_f32()
+}
+
+priv fn top(xs: Vec<f32>) -> u64 {
+    let best: u64 = 0
+    for i in 1..xs.len() { if xs[i] > xs[best] { best = i } }
+    best
+}
+
+/// How much better the best choice has to be than an average one, and than the second best.
+/// Below that, the choice hardly matters or luck decides.
+const MIN_STAKES: f32 = 0.2
+const MIN_LEAD: f32 = 0.08
+
+/// Whether scouting shows one clear best choice.
+priv fn is_clear(xs: Vec<f32>, best: u64) -> bool {
+    if xs[best] - mean(xs) < MIN_STAKES { return false }
+    for i in 0..xs.len() { if i != best && xs[best] - xs[i] < MIN_LEAD { return false } }
+    true
+}
+
+/// Makes a quiz. Half of it has an enemy in view, and in each half no choice is the best one in more
+/// than about a third, so a habit doesn't get far.
+/// `pool` is how many moments it looks at in one go.
+pub fn make_quiz(seed: u64, count: u64, pool: u64 = 300) -> Vec<Situation> needs { Libm, std.tasks.Tasks } {
+    let out: Vec<Situation> = []
+    // By half: with nobody in view, and with an enemy in view.
+    let used: [[u64; 9]; 2] = [[0; 9]; 2]
+    let half = (count + 1) / 2
+    let cap = half * 3 / 10 + 1
+    let filled: [u64; 2] = [0; 2]
+    for round in 0..60u64 {
+        if out.len() >= count { break }
+        let moments = collect(seed_for(seed, round), pool)
+        // First a quick look at every moment, then many fresh plays for the ones that matter.
+        let looks = std.tasks.par_map_dynamic(moments, 1) { m => scout(m) }
+        let picked: Vec<Moment> = []
+        for i in 0..moments.len() {
+            let place = top(looks[i])
+            let best = open_choices(moments[i])[place]
+            let part: u64 = if moments[i].sim.nearest_visible(moments[i].id).is_some() { 1 } else { 0 }
+            if !is_clear(looks[i], place) || used[part][best] >= cap || filled[part] >= half || out.len() + picked.len() >= count { continue }
+            used[part][best] += 1
+            filled[part] += 1
+            picked.push(moments[i].clone())
+        }
+        let done = std.tasks.par_map_dynamic(picked, 1) { m => score_moment(m) }
+        for s in move done { out.push(move s) }
+    }
+    out
+}
+
+priv fn scout(m: Moment) -> Vec<f32> needs { Libm } { [average(m, .Some(c), 0, SCOUT_PLAYS).value for c in open_choices(m)] }
+
+priv fn score_moment(m: Moment) -> Situation needs { Libm } {
+    let open = open_choices(m)
+    let values: Vec<f32> = [average(m, .Some(c), 1000, SCORE_PLAYS).value for c in open]
+    let usual = average(m, .None, 1000, SCORE_PLAYS)
+    let canvas = Canvas.new(512, 288)
+    Renderer.new(m.sim.map).draw(m.sim, m.id, mut canvas, .None, "")
+    let by_rule = rules(m.sim, m.id, m.memory)
+    let place: u64 = 0
+    for i in 0..open.len() { if open[i] == by_rule { place = i } }
+    Situation { text: tell(m), picture: canvas.jpeg(80), open, values, best: top(scout(m)), rules: place, survive: usual.survived, kill: usual.killed }
+}

@@ -1,0 +1,158 @@
+namespace fpsbench
+
+/// The system's single-precision math. The Rust version ends up in the same functions, and results
+/// that differ in the last bit would grow into a different match, so the match uses only these.
+pub shareable extern service Libm {
+    fn atan(x: f32) -> f32 = "atanf";
+    fn atan2(y: f32, x: f32) -> f32 = "atan2f";
+    fn sin_cos(x: f32) -> SinCos = "__sincosf_stret";
+    fn sin_cos_into(x: f32, mut sin: f32, mut cos: f32) = "sincosf";
+}
+
+/// Both at once: macOS rounds them differently from its separate `sinf` and `cosf`.
+@repr(C)
+@derive(Copy)
+pub struct SinCos { pub sin: f32, pub cos: f32 }
+
+pub fn sin_cos(x: f32) -> SinCos needs { Libm } {
+    match std.os.target() {
+        .MacOs => Libm.sin_cos(x),
+        _ => {
+            let r = SinCos { sin: 0.0, cos: 0.0 }
+            Libm.sin_cos_into(x, mut r.sin, mut r.cos)
+            r
+        },
+    }
+}
+
+const PI: f32 = 3.141_592_7
+const TAU: f32 = 6.283_185_5
+const RADS_PER_DEG: f32 = 0.017_453_292
+const DEGS_PER_RAD: f32 = 57.295_78
+
+pub fn to_radians(deg: f32) -> f32 { deg * RADS_PER_DEG }
+pub fn to_degrees(rad: f32) -> f32 { rad * DEGS_PER_RAD }
+
+/// `x` rounded to a step of `1 / scale`, as the replay stores it.
+pub fn round_to(x: f32, scale: f32) -> f32 { (x * scale).round() / scale }
+
+@derive(Copy, Eq)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+@inline
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline
+pub fn Vec3.scale(a: Vec3, k: f32) -> Vec3 { vec3(a.x * k, a.y * k, a.z * k) }
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@inline
+pub fn Vec3.length(a: Vec3) -> f32 { a.dot(a).sqrt() }
+pub fn Vec3.normalized(a: Vec3) -> Vec3 {
+    let len = a.length()
+    if len > 0.000001 { vec3(a.x / len, a.y / len, a.z / len) } else { ZERO }
+}
+@inline
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f32 { a.sub(b).length() }
+@inline
+pub fn Vec3.dist_xz(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    (dx * dx + dz * dz).sqrt()
+}
+@inline
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+pub fn forward_from_angles(yaw: f32, pitch: f32) -> Vec3 needs { Libm } {
+    let y = sin_cos(yaw)
+    let p = sin_cos(pitch)
+    vec3(y.sin * p.cos, p.sin, y.cos * p.cos).normalized()
+}
+
+pub fn right_from_yaw(yaw: f32) -> Vec3 needs { Libm } {
+    let y = sin_cos(yaw)
+    vec3(y.cos, 0.0, -y.sin)
+}
+
+pub fn forward_xz_from_yaw(yaw: f32) -> Vec3 needs { Libm } {
+    let y = sin_cos(yaw)
+    vec3(y.sin, 0.0, y.cos)
+}
+
+pub fn wrap_angle(angle: f32) -> f32 {
+    let a = angle
+    while a > PI { a -= TAU }
+    while a < -PI { a += TAU }
+    a
+}
+
+/// Where a ray enters a box, or leaves it when it starts inside.
+pub fn ray_aabb(origin: Vec3, dir: Vec3, lo: Vec3, hi: Vec3, max_t: f32) -> Option<f32> {
+    let near: f32 = 0.0
+    let far = max_t
+    if !slab(origin.x, dir.x, lo.x, hi.x, mut near, mut far) { return .None }
+    if !slab(origin.y, dir.y, lo.y, hi.y, mut near, mut far) { return .None }
+    if !slab(origin.z, dir.z, lo.z, hi.z, mut near, mut far) { return .None }
+    if far < 0.0 { .None } else if near >= 0.0 { .Some(near) } else { .Some(far) }
+}
+
+@inline
+priv fn slab(o: f32, d: f32, lo: f32, hi: f32, mut near: f32, mut far: f32) -> bool {
+    if d.abs() < 0.0000001 { return o >= lo && o <= hi }
+    let inv = 1.0 / d
+    let a = (lo - o) * inv
+    let b = (hi - o) * inv
+    if a > b {
+        near = near.max(b)
+        far = far.min(a)
+    } else {
+        near = near.max(a)
+        far = far.min(b)
+    }
+    near <= far
+}
+
+pub fn ray_sphere(origin: Vec3, dir: Vec3, center: Vec3, radius: f32, max_t: f32) -> Option<f32> {
+    let oc = origin.sub(center)
+    let b = oc.dot(dir)
+    let c = oc.dot(oc) - radius * radius
+    let disc = b * b - c
+    if disc < 0.0 { return .None }
+    let root = disc.sqrt()
+    let near = -b - root
+    if near >= 0.0 && near <= max_t { return .Some(near) }
+    let far = -b + root
+    if far >= 0.0 && far <= max_t { return .Some(far) }
+    .None
+}
+
+/// The match's own random numbers (xorshift64*), so a seed always gives the same match.
+pub struct Rng { priv state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.state = x
+    x * 0x2545_F491_4F6C_DD1D
+}
+
+/// From 0 up to, but not including, 1.
+pub fn Rng.unit(mut r: Rng) -> f32 { (r.next() >> 40).to_f32() / 16777216.0 }
+pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * r.unit() }
+pub fn Rng.below(mut r: Rng, len: u64) -> u64 { if len == 0 { 0 } else { r.next() % len } }

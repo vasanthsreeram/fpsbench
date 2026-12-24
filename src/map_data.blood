@@ -1,0 +1,102 @@
+namespace fpsbench
+
+// The arena's boxes, spawns and walking points.
+
+priv fn map_boxes() -> Vec<WorldBox> {
+    let b: Vec<WorldBox> = []
+    add_wall(mut b, 0.0, 0.0, 60.0, 1.5, 5.4, [122, 124, 132])
+    add_wall(mut b, 0.0, 50.5, 60.0, 52.0, 5.4, [122, 124, 132])
+    add_wall(mut b, 0.0, 1.5, 1.5, 50.5, 5.4, [188, 128, 92])
+    add_wall(mut b, 58.5, 1.5, 60.0, 50.5, 5.4, [102, 148, 122])
+    add_wall(mut b, 1.5, 8.2, 10.5, 9.5, 4.4, [188, 128, 92])
+    add_wall(mut b, 16.0, 8.2, 27.0, 9.5, 4.4, [104, 134, 166])
+    add_wall(mut b, 33.0, 8.2, 44.0, 9.5, 4.4, [102, 148, 122])
+    add_wall(mut b, 49.5, 8.2, 58.5, 9.5, 4.4, [102, 148, 122])
+    add_wall(mut b, 8.0, 23.0, 12.2, 39.0, 4.2, [188, 128, 92])
+    add_wall(mut b, 19.5, 9.5, 21.0, 13.5, 4.4, [188, 128, 92])
+    add_wall(mut b, 19.5, 19.5, 21.0, 39.0, 4.4, [184, 162, 118])
+    add_wall(mut b, 21.0, 22.5, 27.0, 24.0, 4.2, [104, 134, 166])
+    add_wall(mut b, 33.0, 22.5, 39.0, 24.0, 4.2, [104, 134, 166])
+    add_wall(mut b, 39.0, 9.5, 40.5, 13.5, 4.4, [102, 148, 122])
+    add_wall(mut b, 39.0, 19.5, 40.5, 26.0, 4.4, [148, 114, 86])
+    add_wall(mut b, 39.0, 32.5, 40.5, 39.0, 4.4, [184, 162, 118])
+    add_wall(mut b, 40.5, 21.5, 42.2, 23.0, 4.2, [148, 114, 86])
+    add_wall(mut b, 47.2, 21.5, 51.5, 23.0, 4.2, [148, 114, 86])
+    add_wall(mut b, 48.0, 23.0, 51.5, 39.0, 4.2, [102, 148, 122])
+    add_wall(mut b, 40.5, 34.0, 42.2, 35.5, 4.0, [148, 114, 86])
+    add_wall(mut b, 46.2, 34.0, 48.0, 35.5, 4.0, [148, 114, 86])
+    add_trim(mut b, 1.52, 3.1, 9.6, 1.65, 3.6, 22.8, [238, 108, 52])
+    add_trim(mut b, 10.5, 3.6, 8.15, 16.0, 4.4, 9.55, [238, 108, 52])
+    add_trim(mut b, 27.0, 3.6, 22.45, 33.0, 4.2, 24.05, [62, 164, 236])
+    add_trim(mut b, 27.0, 3.6, 8.15, 33.0, 4.4, 9.55, [62, 164, 236])
+    add_trim(mut b, 44.0, 3.6, 8.15, 49.5, 4.4, 9.55, [56, 204, 134])
+    add_trim(mut b, 58.35, 3.1, 9.6, 58.48, 3.6, 22.8, [56, 204, 134])
+    add_trim(mut b, 42.2, 3.4, 21.45, 47.2, 4.2, 23.05, [224, 164, 68])
+    add_trim(mut b, 19.45, 3.5, 13.5, 21.05, 4.4, 19.5, [226, 138, 72])
+    add_trim(mut b, 38.95, 3.5, 13.5, 40.55, 4.4, 19.5, [72, 194, 162])
+    add_crate(mut b, 8.2, 14.5, 11.0, 17.2, 2.25, true)
+    add_crate(mut b, 11.0, 15.2, 12.6, 16.8, 1.15, false)
+    add_crate(mut b, 3.4, 11.4, 5.6, 13.4, 1.85, false)
+    add_crate(mut b, 5.6, 30.0, 7.6, 32.0, 1.85, true)
+    b.push(WorldBox { min: vec3(15.8, 0.0, 9.8), max: vec3(19.2, 0.65, 12.6), color: [164, 116, 84], material: .Platform, solid: true })
+    add_crate(mut b, 28.4, 14.2, 31.6, 17.8, 2.85, true)
+    add_crate(mut b, 22.8, 11.0, 24.6, 12.8, 1.65, false)
+    add_crate(mut b, 35.4, 11.0, 37.2, 12.8, 1.65, false)
+    add_crate(mut b, 28.6, 30.2, 31.4, 32.4, 1.95, true)
+    add_crate(mut b, 23.2, 34.4, 25.0, 36.0, 1.15, false)
+    add_crate(mut b, 35.0, 34.4, 36.8, 36.2, 1.75, false)
+    add_crate(mut b, 43.4, 27.6, 45.2, 29.4, 2.1, false)
+    add_crate(mut b, 48.2, 14.0, 51.2, 16.8, 2.35, true)
+    add_crate(mut b, 46.2, 14.8, 48.2, 16.5, 1.15, false)
+    add_crate(mut b, 54.2, 11.2, 56.4, 13.2, 1.8, false)
+    add_crate(mut b, 52.0, 29.6, 54.0, 31.6, 1.85, true)
+    add_crate(mut b, 28.5, 3.8, 31.5, 5.6, 1.8, false)
+    add_crate(mut b, 28.5, 44.6, 31.5, 46.4, 1.8, false)
+    b
+}
+
+priv fn map_spawns() -> Vec<SpawnPoint> {
+    [
+        SpawnPoint { pos: vec3(5.0, 0.0, 19.0), yaw: 0.4, zone: .ASite },
+        SpawnPoint { pos: vec3(14.0, 0.0, 11.8), yaw: 2.9, zone: .ASite },
+        SpawnPoint { pos: vec3(4.5, 0.0, 36.5), yaw: 0.0, zone: .ALong },
+        SpawnPoint { pos: vec3(15.5, 0.0, 31.0), yaw: 0.0, zone: .AShort },
+        SpawnPoint { pos: vec3(25.0, 0.0, 17.5), yaw: 1.5, zone: .BSite },
+        SpawnPoint { pos: vec3(35.0, 0.0, 17.5), yaw: -1.5, zone: .BSite },
+        SpawnPoint { pos: vec3(25.5, 0.0, 27.5), yaw: 0.4, zone: .Mid },
+        SpawnPoint { pos: vec3(34.5, 0.0, 28.0), yaw: -0.5, zone: .Mid },
+        SpawnPoint { pos: vec3(44.5, 0.0, 25.0), yaw: 3.1, zone: .Garage },
+        SpawnPoint { pos: vec3(44.5, 0.0, 12.2), yaw: 1.8, zone: .CSite },
+        SpawnPoint { pos: vec3(55.5, 0.0, 18.5), yaw: -1.2, zone: .CSite },
+        SpawnPoint { pos: vec3(55.2, 0.0, 36.5), yaw: 0.0, zone: .CLong },
+        SpawnPoint { pos: vec3(22.0, 0.0, 5.0), yaw: 1.5, zone: .DefenderSpawn },
+        SpawnPoint { pos: vec3(38.0, 0.0, 5.0), yaw: -1.5, zone: .DefenderSpawn },
+        SpawnPoint { pos: vec3(15.0, 0.0, 45.0), yaw: 0.2, zone: .AttackerSpawn },
+        SpawnPoint { pos: vec3(45.0, 0.0, 45.0), yaw: -0.2, zone: .AttackerSpawn }
+    ]
+}
+
+priv fn map_waypoints() -> Vec<Waypoint> {
+    [
+        Waypoint { pos: vec3(4.6, 0.0, 18.0), zone: .ASite, neighbors: [1, 2, 3] },
+        Waypoint { pos: vec3(14.2, 0.0, 16.5), zone: .ASite, neighbors: [0, 3, 4, 5] },
+        Waypoint { pos: vec3(4.6, 0.0, 27.5), zone: .ALong, neighbors: [0, 6] },
+        Waypoint { pos: vec3(15.5, 0.0, 29.0), zone: .AShort, neighbors: [0, 1, 7] },
+        Waypoint { pos: vec3(13.2, 0.0, 5.0), zone: .DefenderSpawn, neighbors: [1, 8] },
+        Waypoint { pos: vec3(20.2, 0.0, 16.5), zone: .ALink, neighbors: [1, 9] },
+        Waypoint { pos: vec3(4.8, 0.0, 43.0), zone: .AttackerSpawn, neighbors: [2, 7] },
+        Waypoint { pos: vec3(16.0, 0.0, 43.0), zone: .AttackerSpawn, neighbors: [3, 6, 10] },
+        Waypoint { pos: vec3(30.0, 0.0, 5.0), zone: .DefenderSpawn, neighbors: [4, 9, 11, 12] },
+        Waypoint { pos: vec3(25.0, 0.0, 17.0), zone: .BSite, neighbors: [5, 8, 11, 13] },
+        Waypoint { pos: vec3(30.0, 0.0, 41.5), zone: .AttackerSpawn, neighbors: [7, 13, 14, 19] },
+        Waypoint { pos: vec3(35.0, 0.0, 17.0), zone: .BSite, neighbors: [8, 9, 13, 15] },
+        Waypoint { pos: vec3(46.8, 0.0, 5.0), zone: .DefenderSpawn, neighbors: [8, 16] },
+        Waypoint { pos: vec3(30.0, 0.0, 26.5), zone: .Mid, neighbors: [9, 10, 11, 14] },
+        Waypoint { pos: vec3(37.5, 0.0, 29.2), zone: .Mid, neighbors: [10, 13, 17] },
+        Waypoint { pos: vec3(40.0, 0.0, 16.5), zone: .CLink, neighbors: [11, 16] },
+        Waypoint { pos: vec3(44.5, 0.0, 16.5), zone: .CSite, neighbors: [12, 15, 17, 18] },
+        Waypoint { pos: vec3(44.5, 0.0, 25.0), zone: .Garage, neighbors: [14, 16, 19] },
+        Waypoint { pos: vec3(55.2, 0.0, 18.5), zone: .CSite, neighbors: [16, 19] },
+        Waypoint { pos: vec3(55.0, 0.0, 42.5), zone: .CLong, neighbors: [10, 17, 18] }
+    ]
+}

@@ -157,6 +157,12 @@ def systemone(url, model, state, images, timeout):
     if r.status_code >= 400:
         raise RuntimeError(f"systemone {r.status_code}: {r.text[:300]}")
     ans = r.json()["answers"]
+    # Some servers (MLX-VLM) call the answer "value" and the share "probability".
+    for a in ans.values():
+        if a.get("type") == "choice":
+            a.setdefault("choice", a.get("value"))
+        elif "noul" not in a:
+            a["noul"] = a["probability"]
     track = ans["track"]["choice"]
     move = ans["move"]["choice"]
     if track in ("route", "last_seen"):

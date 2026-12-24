@@ -1,0 +1,215 @@
+namespace fpsbench
+
+priv fn duel(seed: u64) -> Simulation {
+    let s = Simulation.new(2, 60.0, 20, seed)
+    for a in mut s.agents { a.spawn_shield = 0.0 }
+    s
+}
+
+priv fn aim(mut s: Simulation, at: Vec3) needs { Libm } {
+    let (yaw, pitch) = aim_error(s.agents[0], at)
+    s.agents[0].yaw += to_radians(yaw)
+    s.agents[0].pitch += to_radians(pitch)
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+
+test "the map's zones are where they belong and no spawn is inside a wall" {
+    assert zone_at(10.0, 16.0) == .ASite && zone_at(30.0, 16.0) == .BSite && zone_at(49.0, 16.0) == .CSite
+    assert zone_at(30.0, 30.0) == .Mid && zone_at(44.0, 26.0) == .Garage && zone_at(4.5, 30.0) == .ALong && zone_at(55.0, 30.0) == .CLong
+    let m = HavenMap.build()
+    assert m.boxes.len() == 48 && m.spawns.len() == 16 && m.waypoints.len() == 20
+    for sp in m.spawns { assert !m.collides(sp.pos.x, sp.pos.z, sp.pos.y, AGENT_RADIUS) }
+}
+
+test "a body shot hurts and a headshot kills" {
+    provide { Libm } {
+        let s = duel(7)
+        s.agents[0].pos = vec3(5.0, 0.0, 18.0)
+        s.agents[1].pos = vec3(5.0, 0.0, 24.0)
+        aim(mut s, vec3(5.0, 1.0, 24.0))
+        assert s.step([AgentAction { shoot: true }]).is_empty()
+        assert s.agents[1].alive && s.agents[1].hp + s.agents[1].armor < 150.0
+        for _ in 0..10 { let _ = s.step([]) }
+        let head = s.agents[1].head()
+        aim(mut s, head)
+        let kills = s.step([AgentAction { shoot: true }])
+        assert kills.len() == 1 && kills[0].headshot
+        assert s.agents[0].stats.kills == 1 && s.agents[0].stats.headshots == 1 && !s.agents[1].alive
+    }
+}
+
+test "walls stop views and bullets" {
+    provide { Libm } {
+        let s = duel(11)
+        s.agents[0].pos = vec3(16.0, 0.0, 28.0)
+        s.agents[1].pos = vec3(26.0, 0.0, 28.0)
+        s.agents[0].yaw = PI / 2.0
+        assert !s.can_see(0, 1)
+        assert s.step([AgentAction { shoot: true }]).is_empty() && s.agents[1].hp == 100.0
+    }
+}
+
+test "abilities work only when they're on" {
+    provide { Libm } {
+        let s = Simulation.new(5, 60.0, 20, 19)
+        let start = s.agents[0].pos
+        let actions: Vec<AgentAction> = [AgentAction { cast_ability: .Some(1), switch_weapon: .Some("Phantom") }, AgentAction {}, AgentAction {}, AgentAction { cast_ability: .Some(1) }]
+        let _ = s.step(actions)
+        assert s.smokes.is_empty() && s.agents[0].stats.abilities_used == 0 && s.agents[0].weapon.kind == .Phantom
+        s.abilities_enabled = true
+        let _ = s.step(actions)
+        let _ = s.step([])
+        assert !s.smokes.is_empty() && s.agents[0].pos.dist_xz(start) > 0.3
+    }
+}
+
+test "a jump leaves the ground and lands" {
+    provide { Libm } {
+        let s = duel(55)
+        s.agents[0].pos = vec3(30.0, 0.0, 28.0)
+        let _ = s.step([AgentAction { jump: true, move_forward: 1.0 }])
+        assert !s.agents[0].grounded && s.agents[0].pos.y > 0.1
+        for _ in 0..20 { let _ = s.step([]) }
+        assert s.agents[0].grounded
+        let w = s.agents[0].weapon
+        assert w.spread_deg(2.0, false, true) > w.spread_deg(2.0, false, false) + 4.0
+    }
+}
+
+test "the accessible preset helps with aiming" {
+    provide { Libm } {
+        let s = duel(99)
+        s.preset = .Accessible
+        s.agents[0].pos = vec3(5.0, 0.0, 18.0)
+        s.agents[1].pos = vec3(5.0, 0.0, 24.0)
+        s.agents[0].yaw = to_radians(6.0)
+        s.agents[0].pitch = 0.0
+        let _ = s.step([AgentAction { shoot: true }])
+        assert s.agents[0].stats.hits >= 1
+        let text = accessible_prompt(s, 0, Memory {})
+        assert text.contains("enemy_visible=true") && text.contains("HUD:")
+    }
+}
+
+test "bots fight, and the same seed gives the same match" {
+    provide { Libm } {
+        let ends: Vec<Vec3> = []
+        for _ in 0..2u64 {
+            let s = Simulation.new(5, 18.0, 20, 42)
+            let bots: Vec<Bot> = [Bot.new(42 + i * 997, i * 4 % 20) for i in 0..5u64]
+            while !s.is_finished() {
+                let actions: Vec<AgentAction> = []
+                for i in 0..5u64 { actions.push(bots[i].decide(s, i)) }
+                let _ = s.step(actions)
+            }
+            let kills: u32 = 0
+            for a in s.agents { kills += a.stats.kills }
+            assert kills >= 3
+            ends.push(s.agents[0].pos)
+            let c = Canvas.new(320, 180)
+            Renderer.new(s.map).draw(s, 0, mut c, .None, "")
+            assert c.jpeg(72).len() > 1000 && c.png().len() > 1000
+        }
+        assert ends[0] == ends[1]
+    }
+}
+
+test "actions are read from fenced and loose replies" {
+    let raw = "```json\n{\"move_forward\": \"W\", \"move_right\": -0.5, \"yaw_delta\": 12.5, \"pitch_delta\": -2, \"shoot\": true, \"cast_ability\": \"1\", \"switch_weapon\": \"Operator\"}\n```"
+    let .Ok(a) = read_action(raw) else { fail NotFound {} }
+    assert a.move_forward == 1.0 && a.move_right == -0.5 && a.yaw_delta == 12.5 && a.pitch_delta == -2.0
+    assert a.shoot && a.cast_ability == .Some(1) && a.switch_weapon == .Some("Operator")
+    let .Ok(b) = read_action(r#"Sure: {"move":"forward","aim":"slight_left","shoot":true} ok?"#) else { fail NotFound {} }
+    assert b.move_forward == 1.0 && b.yaw_delta == -7.0 && b.shoot
+    assert !read_action("no object").is_ok() && !read_action("{\"a\": ").is_ok()
+}
+
+test "a coach's patch stays within its limits and ignores nonsense" {
+    let raw = r#"{"aggression": 2.5, "preferred_range": 1.0, "strafe_cadence": 0.1, "burst_vs_tap_dist": 99.0, "peek_style": "Hold", "retreat_hp": 120.0, "preaim_sensitivity": 9.0, "aim_head_bias": 0.99, "zone_preference": "Mid", "weapon_choice": "Phantom", "active_directive": "HOLD_MID_TAP", "focus_enemy": "sol", "avoid_zone": "A Long", "rationale": "Lock mid with Phantom"}"#
+    let .Ok(r) = read_patch(Harness {}, Order {}, raw) else { fail NotFound {} }
+    let h = r.0
+    assert h.aggression == 1.0 && h.preferred_range == 5.0 && h.strafe_cadence == 0.25 && h.burst_vs_tap_dist == 30.0
+    assert h.retreat_hp == 85.0 && h.preaim_sensitivity == 1.5 && close_to(h.aim_head_bias, 0.98) && h.peek_style == .Hold
+    assert h.zone_preference == .Some(.Mid) && h.weapon_choice == .Some(.Phantom)
+    assert r.1.directive == "HOLD_MID_TAP" && r.1.focus_enemy == .Some("SOL") && r.1.avoid_zone == .Some(.ALong) && r.2.len() == 13
+    let .Ok(back) = read_patch(h, r.1, r#"{"zone_preference": null, "weapon_choice": "none", "avoid_zone": null, "peek_style": "invalid_style"}"#) else { fail NotFound {} }
+    assert back.0.zone_preference.is_none() && back.0.weapon_choice.is_none() && back.1.avoid_zone.is_none() && back.0.peek_style == .Hold
+}
+
+test "replies are read with and without Keyholder around them" {
+    let plain = r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.5}}"#
+    assert read_reply(plain) == .Ok("hello")
+    assert read_reply("{\"ok\":true,\"body\":${quoted(plain)}}") == .Ok("hello")
+    assert read_reply(r#"{"ok":false,"error":"denied"}"#) == .Err("denied")
+    let u = read_usage(plain)
+    assert u.total == 5 && u.cost == 0.5
+}
+
+test "the quiz is repeatable, and its scores mean what they say" {
+    provide { Libm, std.tasks.PoolTasks } {
+        let quiz = make_quiz(3, 2, 16)
+        let again = make_quiz(3, 2, 16)
+        assert quiz.len() == 2
+        for i in 0..2u64 {
+            assert quiz[i].text == again[i].text && quiz[i].values == again[i].values
+            assert quiz[i].open.len() == quiz[i].values.len() && quiz[i].survive >= 0.0 && quiz[i].survive <= 1.0
+        }
+        let all: Vec<u64> = [0, 1]
+        assert close_to(decision_score(quiz, [Option<u64>.Some(q.best) for q in quiz], all), 100.0)
+        assert close_to(decision_score(quiz, [Option<u64>.None for _ in quiz], all), 0.0)
+        let truth: Vec<f32> = [q.survive for q in quiz]
+        assert close_to(forecast_score(truth, [Option<f32>.Some(x) for x in truth]), 100.0)
+        assert close_to(forecast_score(truth, [Option<f32>.None for _ in truth]), 0.0)
+    }
+}
+
+test "decision replies are read in every service's shape" {
+    let open: Vec<u64> = [0, 4]
+    let shapes: Vec<str> = [
+        r#"{"answers":[{"type":"choice","name":"plan","choice":"run_on","probabilities":[{"value":"run_on","probability":0.75},{"value":"fight_moving","probability":0.25}]},{"type":"predicate","name":"survive","probability":0.5}]}"#,
+        r#"{"answers":{"plan":{"choice":"run_on","probabilities":{"run_on":0.75,"fight_moving":0.25}},"survive":{"noul":0.5}}}"#,
+        r#"{"answers":{"plan":{"value":"run_on","probabilities":{"run_on":0.75,"fight_moving":0.25}},"survive":{"type":"bool","value":true,"probability":0.5}}}"#
+    ]
+    for s in shapes {
+        let r = read_exam(Answer { agent: 0, reply: .Ok(s.clone()), latency_ms: 9 }, open)
+        assert r.pick == .Some(1) && r.shares == [0.25, 0.75] && r.survive == .Some(0.5) && r.kill.is_none() && r.error.is_empty()
+    }
+    assert !read_exam(Answer { agent: 0, reply: .Ok("{}"), latency_ms: 9 }, open).error.is_empty()
+}
+
+/// The hits of a player without a model, by drill.
+priv fn range_hits(calls: Vec<Call>, ms: f64, leads: bool) -> [u64; 4] needs { Libm } {
+    let clicks: Vec<Click> = [robot(c, ms, leads) for c in calls]
+    let replay = range_replay("test", 5)
+    let (shots, _) = play_calls(calls, clicks, mut replay)
+    let out: [u64; 4] = [0; 4]
+    for i in 0..shots.len() { for d in 0..4u64 { if DRILLS[d] == calls[i].drill && shots[i].right { out[d] += 1 } } }
+    out
+}
+
+test "on the practice range only aiming ahead hits moving targets" {
+    provide { Libm } {
+        let calls = make_calls(5, 80)
+        assert range_hits(calls, 0.0, true) == [20, 20, 20, 20]
+        let ahead = range_hits(calls, 250.0, true)
+        let behind = range_hits(calls, 250.0, false)
+        assert ahead[0] == 20 && behind[0] == 20 && ahead[2] >= 15 && behind[2] <= 5
+        // Whoever takes longer than the targets stay up hits nothing.
+        assert range_hits(calls, 3100.0, true) == [0, 0, 0, 0]
+    }
+}
+
+test "a click is read from every service's shape" {
+    let shapes: Vec<str> = [
+        r#"{"answers":[{"type":"choice","name":"turn","choice":"left_12"},{"type":"choice","name":"height","choice":"up_5"}]}"#,
+        r#"{"answers":{"turn":{"choice":"left_12"},"height":{"choice":"up_5"}}}"#,
+        r#"{"answers":{"turn":{"value":"left_12"},"height":{"value":"up_5"}}}"#
+    ]
+    for s in shapes {
+        let c = read_click(Answer { agent: 0, reply: .Ok(s.clone()), latency_ms: 9 })
+        assert c.turn == -12.0 && c.height == 5.0 && c.ms == 9.0 && c.error.is_empty()
+    }
+    assert !read_click(Answer { agent: 0, reply: .Ok(r#"{"answers":{"turn":{"choice":"left_99"},"height":{"choice":"up_5"}}}"#), latency_ms: 9 }).error.is_empty()
+    assert read_click(Answer { agent: 0, reply: .Ok(r#"{"answers":[{"type":"refusal","name":"turn"},{"type":"refusal","name":"height"}]}"#), latency_ms: 9 }).error == REFUSED
+}

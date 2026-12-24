@@ -1,0 +1,494 @@
+namespace fpsbench
+
+/// What an agent wants to do for one tick.
+pub struct AgentAction {
+    pub move_forward: f32 = 0.0
+    pub move_right: f32 = 0.0
+    pub yaw_delta: f32 = 0.0
+    pub pitch_delta: f32 = 0.0
+    pub shoot: bool = false
+    pub reload: bool = false
+    pub switch_weapon: Option<str> = .None
+    pub cast_ability: Option<u8> = .None
+    pub crouch: bool = false
+    pub walk: bool = false
+    pub jump: bool = false
+}
+
+@derive(Copy)
+pub struct KillEvent {
+    pub tick: u64
+    pub time: f32
+    pub killer: u64
+    pub victim: u64
+    pub weapon: WeaponKind
+    pub headshot: bool
+    pub zone: ZoneId
+}
+
+@derive(Copy)
+pub struct Tracer { pub start: Vec3, pub end: Vec3, pub color: [u8; 3], pub ttl: f32 }
+
+@derive(Copy)
+pub struct SmokeCloud { pub owner: u64, pub center: Vec3, pub radius: f32, pub color: [u8; 3], pub ttl: f32 }
+
+@derive(Copy)
+pub struct ReconPulse { pub owner: u64, pub center: Vec3, pub max_radius: f32, pub age: f32, pub duration: f32 }
+
+@derive(Copy, Eq)
+pub enum Preset { Standard, Accessible }
+
+pub struct Simulation {
+    pub map: HavenMap
+    pub agents: Vec<AgentState>
+    pub tracers: Vec<Tracer> = []
+    pub smokes: Vec<SmokeCloud> = []
+    pub recons: Vec<ReconPulse> = []
+    /// The latest 24 kills, oldest first.
+    pub killfeed: Vec<KillEvent> = []
+    pub tick: u64 = 0
+    pub time: f32 = 0.0
+    pub duration: f32
+    pub dt: f32
+    pub abilities_enabled: bool = false
+    pub forced_weapon: Option<WeaponKind> = .None
+    pub preset: Preset = .Standard
+    pub rng: Rng
+}
+
+pub fn Simulation.new(num_agents: u64, duration: f32, tick_rate: u32, seed: u64) -> Simulation {
+    let map = HavenMap.build()
+    let rng = Rng.new(seed)
+    let used: Vec<u64> = []
+    let agents: Vec<AgentState> = []
+    for i in 0..std.num.clamp(num_agents, 2, MAX_AGENTS) {
+        let best = rng.below(map.spawns.len())
+        for _ in 0..24 {
+            let cand = rng.below(map.spawns.len())
+            if !used.contains(cand) {
+                best = cand
+                break
+            }
+        }
+        used.push(best)
+        agents.push(AgentState.new(i, map.spawns[best].pos, map.spawns[best].yaw))
+    }
+    Simulation { map, agents, duration, dt: 1.0 / std.num.max(tick_rate, 5).to_f32(), rng }
+}
+
+pub fn Simulation.force_weapon(mut s: Simulation, kind: WeaponKind) {
+    s.forced_weapon = .Some(kind)
+    for a in mut s.agents { a.weapon = WeaponState.new(kind) }
+}
+
+pub fn Simulation.is_finished(s: Simulation) -> bool { s.time >= s.duration }
+pub fn Simulation.remaining(s: Simulation) -> f32 { (s.duration - s.time).max(0.0) }
+
+priv fn Simulation.smoke_between(s: Simulation, a: Vec3, b: Vec3) -> bool {
+    let diff = b.sub(a)
+    let dist = diff.length()
+    if dist < 0.0001 { return false }
+    let dir = diff.scale(1.0 / dist)
+    for c in s.smokes {
+        if ray_sphere(a, dir, c.center, c.radius * 0.92, dist).is_some() { return true }
+    }
+    false
+}
+
+pub fn Simulation.can_see(s: Simulation, observer: u64, target: u64) -> bool {
+    if observer == target || !s.agents[observer].alive || !s.agents[target].alive { return false }
+    let a = s.agents[observer].eye()
+    let b = s.agents[target].head()
+    s.map.has_line_of_sight(a, b) && !s.smoke_between(a, b)
+}
+
+/// Whether the observer's minimap shows the target: in view, just fired, or inside a recon pulse.
+pub fn Simulation.is_revealed(s: Simulation, observer: u64, target: u64) -> bool {
+    if observer == target || !s.agents[target].alive { return false }
+    if s.can_see(observer, target) || s.time - s.agents[target].last_fired <= 1.6 { return true }
+    for r in s.recons {
+        if r.owner == observer {
+            let reach = r.max_radius * (r.age / r.duration).clamp(0.1, 1.0)
+            if s.agents[target].pos.dist_xz(r.center) <= reach { return true }
+        }
+    }
+    false
+}
+
+/// The closest enemy in view. The first one wins a tie.
+pub fn Simulation.nearest_visible(s: Simulation, me: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_dist: f32 = 0.0
+    for o in s.agents {
+        if o.id == me || !o.alive || !s.can_see(me, o.id) { continue }
+        let d = s.agents[me].pos.dist(o.pos)
+        if best.is_none() || d < best_dist {
+            best = .Some(o.id)
+            best_dist = d
+        }
+    }
+    best
+}
+
+/// Runs one tick and answers its kills. Agents act in order, so an earlier one's shot counts first.
+pub fn Simulation.step(mut s: Simulation, actions: [AgentAction]) -> Vec<KillEvent> needs { Libm } {
+    let dt = s.dt
+    s.tick += 1
+    s.time += dt
+    for t in mut s.tracers { t.ttl -= dt }
+    s.tracers.retain { t => t.ttl > 0.0 }
+    for c in mut s.smokes { c.ttl -= dt }
+    s.smokes.retain { c => c.ttl > 0.0 }
+    for r in mut s.recons { r.age += dt }
+    s.recons.retain { r => r.age < r.duration }
+
+    let kills: Vec<KillEvent> = []
+    let idle = AgentAction {}
+    for i in 0..s.agents.len() {
+        tick_timers(mut s.agents[i], dt)
+        if !s.agents[i].alive {
+            s.agents[i].respawn_timer -= dt
+            if s.agents[i].respawn_timer <= 0.0 { s.respawn(i) }
+            continue
+        }
+        if i < actions.len() { s.act(i, actions[i], mut kills) } else { s.act(i, idle, mut kills) }
+    }
+    for k in kills { s.killfeed.push(k) }
+    if s.killfeed.len() > 24 { s.killfeed = s.killfeed.slice(s.killfeed.len() - 24, s.killfeed.len()) }
+    kills
+}
+
+priv fn Simulation.act(mut s: Simulation, i: u64, act: AgentAction, mut kills: Vec<KillEvent>) needs { Libm } {
+    s.move_agent(i, act)
+    s.handle_weapon(i, act)
+    if s.abilities_enabled && act.cast_ability is .Some(slot) { s.cast(i, slot) }
+    if act.shoot && s.fire(i) is .Some(kill) { kills.push(kill) }
+}
+
+@inline
+priv fn down(x: f32, by: f32) -> f32 { (x - by).max(0.0) }
+
+priv fn tick_timers(mut a: AgentState, dt: f32) {
+    a.ability_cooldowns[0] = down(a.ability_cooldowns[0], dt)
+    a.ability_cooldowns[1] = down(a.ability_cooldowns[1], dt)
+    a.flash_blind = down(a.flash_blind, dt)
+    a.spawn_shield = down(a.spawn_shield, dt)
+    a.dash_timer = down(a.dash_timer, dt)
+    a.muzzle_flash = down(a.muzzle_flash, dt)
+    a.damage_vignette = down(a.damage_vignette, dt)
+    a.hitmarker = down(a.hitmarker, dt)
+    a.headshot_banner = down(a.headshot_banner, dt)
+    a.death_flash = down(a.death_flash, dt)
+    a.weapon.fire_cooldown = down(a.weapon.fire_cooldown, dt)
+    a.weapon.recoil_kick = down(a.weapon.recoil_kick, dt * 6.0)
+    a.weapon.recoil_heat = down(a.weapon.recoil_heat, a.weapon.kind.spec().recoil_recovery * dt)
+    if a.heal_regen > 0.0 && a.alive {
+        a.heal_regen = down(a.heal_regen, dt)
+        a.hp = (a.hp + 18.0 * dt).min(100.0)
+    }
+}
+
+const AGENT_RADIUS: f32 = 0.42
+const MAX_PITCH: f32 = 0.78
+
+priv fn Simulation.move_agent(mut s: Simulation, i: u64, act: AgentAction) needs { Libm } {
+    let dt = s.dt
+    let crouch = act.crouch && s.agents[i].grounded
+    let walk = act.walk && !crouch && s.agents[i].grounded
+    let yaw = wrap_angle(s.agents[i].yaw + to_radians(act.yaw_delta.clamp(-45.0, 45.0)))
+    let pitch = (s.agents[i].pitch + to_radians(act.pitch_delta.clamp(-30.0, 30.0))).clamp(-MAX_PITCH, MAX_PITCH)
+    if s.preset == .Accessible && act.pitch_delta.abs() < 0.01 { pitch *= (1.0 - dt * 2.5).max(0.0) }
+
+    let wish = forward_xz_from_yaw(yaw).scale(act.move_forward.clamp(-1.0, 1.0)).add(right_from_yaw(yaw).scale(act.move_right.clamp(-1.0, 1.0)))
+    let wish_len = wish.length()
+    if wish_len > 1.0 { wish = wish.scale(1.0 / wish_len) }
+    let run_speed: f32 = if crouch { 2.65 } else if walk { 3.0 } else { s.agents[i].weapon.kind.spec().run_speed }
+
+    let vel = s.agents[i].vel
+    let grounded = s.agents[i].grounded
+    let flat = vec3(vel.x, 0.0, vel.z)
+    let desired = if s.agents[i].dash_timer > 0.0 { flat } else { wish.scale(run_speed) }
+    let accel: f32 = if grounded { 14.0 } else { 2.8 }
+    let next = flat.lerp(desired, (dt * accel).clamp(0.0, 1.0))
+    let vy = vel.y
+    if act.jump && grounded {
+        vy = 6.2
+        grounded = false
+        crouch = false
+    }
+    if !grounded { vy -= 18.5 * dt }
+
+    let pos = s.map.move_and_slide(s.agents[i].pos, vec3(next.x * dt, 0.0, next.z * dt), AGENT_RADIUS)
+    pos.y += vy * dt
+    let floor = s.map.ground_height(pos.x, pos.z, pos.y, AGENT_RADIUS)
+    let landed = pos.y <= floor
+    if landed {
+        pos.y = floor
+        vy = 0.0
+    }
+    s.agents[i].yaw = yaw
+    s.agents[i].pitch = pitch
+    s.agents[i].crouching = crouch
+    s.agents[i].walking = walk
+    s.agents[i].vel = vec3(next.x, vy, next.z)
+    s.agents[i].pos = pos
+    s.agents[i].grounded = landed
+}
+
+priv fn Simulation.handle_weapon(mut s: Simulation, i: u64, act: AgentAction) {
+    let w = s.agents[i].weapon
+    if s.forced_weapon.is_none() && act.switch_weapon is .Some(name) {
+        if WeaponKind.parse(name) is .Some(kind) && kind != w.kind {
+            w = WeaponState.new(kind)
+            w.fire_cooldown = 0.25
+        }
+    }
+    let spec = w.kind.spec()
+    if w.reload_timer > 0.0 {
+        w.reload_timer -= s.dt
+        if w.reload_timer <= 0.0 {
+            w.reload_timer = 0.0
+            let need: u16 = if spec.mag_size > w.ammo { spec.mag_size - w.ammo } else { 0 }
+            let take = std.num.min(need, w.reserve)
+            w.ammo += take
+            w.reserve -= take
+            if w.reserve == 0 { w.reserve = spec.reserve_max }
+        }
+    } else if (act.reload || w.ammo == 0) && w.ammo < spec.mag_size { w.reload_timer = spec.reload_time }
+    s.agents[i].weapon = w
+}
+
+priv fn Simulation.cast(mut s: Simulation, i: u64, slot_from_1: u8) needs { Libm } {
+    if slot_from_1 != 1 && slot_from_1 != 2 { return }
+    let slot = slot_from_1.to_u64() - 1
+    if s.agents[i].ability_cooldowns[slot] > 0.0 { return }
+    let kind = s.agents[i].look.abilities[slot]
+    s.agents[i].ability_cooldowns[slot] = kind.cooldown()
+    s.agents[i].stats.abilities_used += 1
+
+    let eye = s.agents[i].eye()
+    let yaw = s.agents[i].yaw
+    let aim = forward_from_angles(yaw, s.agents[i].pitch)
+    match kind {
+        .Dash => {
+            let v = s.agents[i].vel
+            let dir = if v.length() > 1.0 { vec3(v.x, 0.0, v.z).normalized() } else { forward_xz_from_yaw(yaw) }
+            s.agents[i].vel = dir.scale(14.5)
+            s.agents[i].dash_timer = 0.26
+        },
+        .Heal => {
+            s.agents[i].hp = (s.agents[i].hp + 25.0).min(100.0)
+            s.agents[i].heal_regen = 2.5
+        },
+        .Smoke => {
+            let wall = s.map.raycast(eye, aim, 13.0) ?? 13.0
+            let center = eye.add(aim.scale((wall - 1.2).clamp(2.5, 11.5)))
+            center.y = 1.65
+            s.smokes.push(SmokeCloud { owner: i, center, radius: 3.1, color: s.agents[i].look.primary, ttl: 7.5 })
+        },
+        .Recon => {
+            let wall = s.map.raycast(eye, aim, 16.0) ?? 16.0
+            let center = eye.add(aim.scale((wall - 0.8).max(2.0)))
+            s.recons.push(ReconPulse { owner: i, center, max_radius: 22.0, age: 0.0, duration: 3.2 })
+        },
+        .Flash => {
+            let wall = s.map.raycast(eye, aim, 10.0) ?? 10.0
+            s.flash_from(i, eye.add(aim.scale((wall - 0.8).clamp(2.0, 9.0))))
+        },
+    }
+}
+
+/// Blinds everyone else who looks towards the flash and has it in view.
+priv fn Simulation.flash_from(mut s: Simulation, caster: u64, pop: Vec3) needs { Libm } {
+    for j in 0..s.agents.len() {
+        if j == caster || !s.agents[j].alive { continue }
+        let eye = s.agents[j].eye()
+        let to_pop = pop.sub(eye)
+        let dist = to_pop.length()
+        if dist > 20.0 || !s.map.has_line_of_sight(eye, pop) { continue }
+        let facing = forward_from_angles(s.agents[j].yaw, s.agents[j].pitch).dot(to_pop.normalized())
+        if facing > 0.25 {
+            let dur = (2.1 * facing * (1.0 - dist / 24.0)).clamp(0.45, 2.0)
+            s.agents[j].flash_blind = s.agents[j].flash_blind.max(dur)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Hit { victim: u64, dist: f32, headshot: bool }
+
+priv fn Simulation.fire(mut s: Simulation, shooter: u64) -> Option<KillEvent> needs { Libm } {
+    let w = s.agents[shooter].weapon
+    if w.fire_cooldown > 0.0 || w.is_reloading() || w.ammo == 0 { return .None }
+    let spec = w.kind.spec()
+    let accessible = s.preset == .Accessible
+    let spread = w.spread_deg(s.agents[shooter].speed(), s.agents[shooter].crouching, !s.agents[shooter].grounded)
+    if w.kind != .Knife { w.ammo -= 1 }
+    w.fire_cooldown = spec.fire_interval
+    w.recoil_heat = (w.recoil_heat + 1.0).min(5.0)
+    w.recoil_kick = 1.0
+    s.agents[shooter].weapon = w
+    s.agents[shooter].muzzle_flash = 0.06
+    s.agents[shooter].last_fired = s.time
+    s.agents[shooter].stats.shots_fired += 1
+
+    let eye = s.agents[shooter].eye()
+    let yaw = s.agents[shooter].yaw
+    let pitch = s.agents[shooter].pitch
+    let cone = to_radians(if accessible { spread * 0.45 } else { spread })
+    let jitter_yaw = s.rng.range(-cone, cone)
+    let jitter_pitch = s.rng.range(-cone, cone)
+    let dir = forward_from_angles(yaw + jitter_yaw, pitch + jitter_pitch)
+    if accessible && s.assist(shooter, eye, forward_from_angles(yaw, pitch)) is .Some(target) { dir = dir.lerp(target, 0.90).normalized() }
+    let recoil: f32 = if accessible { 0.20 } else { 0.45 }
+    s.agents[shooter].pitch = (pitch + to_radians(spec.recoil_pitch_deg) * recoil).clamp(-MAX_PITCH, MAX_PITCH)
+
+    let max_range: f32 = if w.kind == .Knife { 2.4 } else { 85.0 }
+    let wall = s.map.raycast(eye, dir, max_range) ?? max_range
+    let found = s.first_hit(shooter, eye, dir, wall)
+    let end_dist = wall
+    let color = spec.accent
+    if found is .Some(h) {
+        end_dist = h.dist
+        if h.headshot { color = [255, 224, 72] }
+    }
+    s.tracers.push(Tracer {
+        start: eye.add(dir.scale(0.65)).sub(vec3(0.0, 0.08, 0.0)), end: eye.add(dir.scale(end_dist)), color, ttl: 0.12
+    })
+    let .Some(hit) = found else { return .None }
+    if s.agents[hit.victim].spawn_shield > 0.0 { return .None }
+    s.damage(shooter, hit, w.kind)
+}
+
+/// The direction to the enemy closest to the crosshair, within 12 degrees.
+priv fn Simulation.assist(s: Simulation, shooter: u64, eye: Vec3, aim: Vec3) -> Option<Vec3> needs { Libm } {
+    let best_dot = sin_cos(to_radians(12.0)).cos
+    let best: Option<Vec3> = .None
+    for j in 0..s.agents.len() {
+        if j == shooter || !s.agents[j].alive || !s.can_see(shooter, j) { continue }
+        let head = s.agents[j].head()
+        let to_target = vec3(head.x, head.y - 0.30, head.z).sub(eye).normalized()
+        let dot = aim.dot(to_target)
+        if dot > best_dot {
+            best_dot = dot
+            best = .Some(to_target)
+        }
+    }
+    best
+}
+
+pub fn Simulation.first_hit(s: Simulation, shooter: u64, eye: Vec3, dir: Vec3, wall: f32) -> Option<Hit> {
+    let accessible = s.preset == .Accessible
+    let scale: f32 = if accessible { 1.25 } else { 1.0 }
+    let best: Option<Hit> = .None
+    let limit = wall
+    for j in 0..s.agents.len() {
+        if j == shooter || !s.agents[j].alive { continue }
+        let head = ray_sphere(eye, dir, s.agents[j].head(), HEAD_RADIUS * scale, limit)
+        let (lo, hi) = s.agents[j].body()
+        if accessible {
+            let pad: f32 = 0.08
+            lo = vec3(lo.x - pad, lo.y, lo.z - pad)
+            hi = vec3(hi.x + pad, hi.y + pad, hi.z + pad)
+        }
+        let hit: Option<Hit> = match (head, ray_aabb(eye, dir, lo, hi, limit)) {
+            (.Some(h), .Some(b)) => .Some(if h <= b + 0.12 { Hit { victim: j, dist: h, headshot: true } } else { Hit { victim: j, dist: b, headshot: false } }),
+            (.Some(h), .None) => .Some(Hit { victim: j, dist: h, headshot: true }),
+            (.None, .Some(b)) => .Some(Hit { victim: j, dist: b, headshot: false }),
+            (.None, .None) => .None,
+        }
+        if hit is .Some(h) {
+            limit = h.dist
+            best = hit
+        }
+    }
+    best
+}
+
+priv fn Simulation.damage(mut s: Simulation, shooter: u64, hit: Hit, weapon: WeaponKind) -> Option<KillEvent> {
+    let spec = weapon.spec()
+    let dmg = if hit.headshot { spec.headshot_damage } else { spec.body_damage }
+    if hit.dist > spec.range_falloff_start { dmg *= spec.range_falloff_mult }
+    s.agents[shooter].stats.hits += 1
+    s.agents[shooter].stats.damage_dealt += dmg
+    s.agents[shooter].hitmarker = if hit.headshot { 0.35 } else { 0.18 }
+    s.agents[shooter].hitmarker_headshot = hit.headshot
+    if hit.headshot { s.agents[shooter].headshot_banner = 0.85 }
+
+    let v = hit.victim
+    s.agents[v].damage_vignette = 0.35
+    let absorbed = (dmg * 0.66).min(s.agents[v].armor)
+    s.agents[v].armor -= absorbed
+    s.agents[v].hp -= dmg - absorbed
+    if s.agents[v].hp > 0.0 { return .None }
+
+    s.agents[v].hp = 0.0
+    s.agents[v].alive = false
+    s.agents[v].respawn_timer = 1.8
+    s.agents[v].death_flash = 0.22
+    s.agents[v].stats.deaths += 1
+    s.agents[v].last_killer = .Some(shooter)
+    s.agents[v].last_killer_headshot = hit.headshot
+    s.agents[shooter].stats.kills += 1
+    if hit.headshot { s.agents[shooter].stats.headshots += 1 }
+    s.agents[shooter].hp = (s.agents[shooter].hp + 25.0).min(100.0)
+    s.agents[shooter].weapon.ammo = spec.mag_size
+    let at = s.agents[v].pos
+    .Some(KillEvent { tick: s.tick, time: s.time, killer: shooter, victim: v, weapon, headshot: hit.headshot, zone: zone_at(at.x, at.z) })
+}
+
+/// Puts an agent back on the spawn that's far from the others and out of their view.
+priv fn Simulation.respawn(mut s: Simulation, i: u64) {
+    let best_score = std.f32.NEG_INFINITY
+    let best: u64 = 0
+    for idx in 0..s.map.spawns.len() {
+        let at = s.map.spawns[idx].pos
+        let min_dist: f32 = 999.0
+        let penalty: f32 = 0.0
+        for j in 0..s.agents.len() {
+            if j == i || !s.agents[j].alive { continue }
+            min_dist = min_dist.min(at.dist_xz(s.agents[j].pos))
+            if s.map.has_line_of_sight(s.agents[j].eye(), vec3(at.x, 1.5, at.z)) { penalty += 18.0 }
+        }
+        let score = min_dist - penalty + s.rng.range(0.0, 4.5)
+        if score > best_score {
+            best_score = score
+            best = idx
+        }
+    }
+    let sp = s.map.spawns[best]
+    s.agents[i].pos = sp.pos
+    s.agents[i].vel = ZERO
+    s.agents[i].yaw = sp.yaw
+    s.agents[i].pitch = 0.0
+    s.agents[i].crouching = false
+    s.agents[i].walking = false
+    s.agents[i].grounded = true
+    s.agents[i].hp = 100.0
+    s.agents[i].armor = 50.0
+    s.agents[i].alive = true
+    s.agents[i].respawn_timer = 0.0
+    s.agents[i].spawn_shield = 0.75
+    s.agents[i].flash_blind = 0.0
+    s.agents[i].heal_regen = 0.0
+    s.agents[i].dash_timer = 0.0
+    s.agents[i].weapon = WeaponState.new(s.agents[i].weapon.kind)
+}
+
+/// Agent ids, best first: most kills, then fewest deaths, then most headshots.
+pub fn Simulation.ranking(s: Simulation) -> Vec<u64> {
+    let ids: Vec<u64> = [a.id for a in s.agents]
+    ids.sort_by { a, b =>
+        let x = s.agents[a].stats
+        let y = s.agents[b].stats
+        if x.kills != y.kills { y.kills.cmp(x.kills) } else if x.deaths != y.deaths { x.deaths.cmp(y.deaths) } else if x.headshots != y.headshots { y.headshots.cmp(x.headshots) } else { a.cmp(b) }
+    }
+    ids
+}
+
+/// The place in the ranking, counted from 1.
+pub fn Simulation.rank_of(s: Simulation, id: u64) -> u64 {
+    let ids = s.ranking()
+    for i in 0..ids.len() { if ids[i] == id { return i + 1 } }
+    1
+}

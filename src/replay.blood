@@ -1,0 +1,142 @@
+namespace fpsbench
+
+/// Collects a match and writes `replay.json` for the web viewer. Finished ticks are kept as text,
+/// so the file can be refreshed during a match without encoding the earlier ticks again.
+pub struct Replay {
+    priv tick_rate: u32
+    priv head: str
+    priv models: Vec<str>
+    priv frames: std.bytes.Bytes
+    priv shots: std.bytes.Bytes
+    priv kills: std.bytes.Bytes
+    priv latencies: Vec<Vec<u64>>
+    priv intents: Vec<[u64; 7]>
+    priv tracers_before: u64 = 0
+    /// On the practice range the others are only targets, named by their color.
+    priv targets: bool = false
+    /// More top-level fields, each with a comma in front.
+    pub extra: str = ""
+}
+
+priv struct Operator { name: str, role: str, color: [u8; 3], accent: [u8; 3] }
+
+/// The neutral names and colors the viewer shows in place of the arena's own.
+priv fn operator(id: u64, targets: bool) -> Operator {
+    if targets && id > 0 {
+        let t = TARGETS[(id - 1) % 3]
+        return Operator { name: t.name, role: "TARGET", color: t.color, accent: [255, 255, 255] }
+    }
+    match id % MAX_AGENTS {
+        0 => Operator { name: "STRIKER", role: "ASSAULT", color: [48, 128, 255], accent: [224, 240, 255] },
+        1 => Operator { name: "WARDEN", role: "BREACHER", color: [245, 158, 11], accent: [255, 243, 214] },
+        2 => Operator { name: "OPTIC", role: "MARKSMAN", color: [34, 197, 94], accent: [220, 252, 231] },
+        3 => Operator { name: "SPARK", role: "TECH", color: [239, 68, 68], accent: [254, 226, 226] },
+        _ => Operator { name: "GHOST", role: "FLANKER", color: [168, 85, 247], accent: [243, 232, 255] },
+    }
+}
+
+pub fn Replay.new(sim: Simulation, models: Vec<str>, tick_rate: u32, seed: u64, targets: bool = false) -> Replay {
+    let boxes: Vec<str> = []
+    for b in sim.map.boxes {
+        boxes.push("{\"min\":${json_vec(b.min)},\"max\":${json_vec(b.max)},\"color\":${json_rgb(b.color)},\"material\":\"${b.material.name()}\"}")
+    }
+    let ops: Vec<str> = []
+    let latencies: Vec<Vec<u64>> = []
+    let intents: Vec<[u64; 7]> = []
+    for a in sim.agents {
+        let o = operator(a.id, targets)
+        let portrait = "/assets/characters/${std.text.ascii_lower_str(operator(a.id, false).name)}.jpg"
+        ops.push("{\"id\":${a.id},\"name\":\"${o.name}\",\"role\":\"${o.role}\",\"model\":${quoted(models[a.id])},\"color\":${json_rgb(o.color)},\"accent\":${json_rgb(o.accent)},\"portrait\":\"$portrait\",\"default_weapon\":\"${a.weapon.kind.generic_name()}\"}")
+        latencies.push([])
+        intents.push([0; 7])
+    }
+    let map = "{\"name\":\"${sim.map.name}\",\"width\":${num(sim.map.width)},\"depth\":${num(sim.map.depth)},\"boxes\":[${std.text.join(boxes, ",")}]}"
+    Replay {
+        tick_rate, head: ",\"seed\":$seed,\"map\":$map,\"operators\":[${std.text.join(ops, ",")}],\"frames\":[", models: models.clone(),
+        frames: std.bytes.Bytes.with_capacity(1 << 20), shots: std.bytes.Bytes.new(), kills: std.bytes.Bytes.new(), latencies, intents, targets
+    }
+}
+
+priv fn round_vec(v: Vec3) -> Vec3 { vec3(round_to(v.x, 100.0), round_to(v.y, 100.0), round_to(v.z, 100.0)) }
+
+/// Adds the state after a tick. `last` holds the decisions that led to it.
+pub fn Replay.record(mut r: Replay, sim: Simulation, last: Vec<Decision>, kills: Vec<KillEvent>) {
+    let time = num(round_to(sim.time, 1000.0))
+    if !r.frames.is_empty() { r.frames.push_byte(',') }
+    r.frames.push_str("{\"tick\":${sim.tick},\"time\":$time,\"agents\":[")
+    for a in sim.agents {
+        let d = last[a.id]
+        r.latencies[a.id].push(d.latency_us)
+        for i in 0..7u64 { if INTENTS[i] == d.intent { r.intents[a.id][i] += 1 } }
+        if a.id > 0 { r.frames.push_byte(',') }
+        r.frames.push_str("{\"id\":${a.id},\"pos\":${json_vec(round_vec(a.pos))},\"yaw\":${num(round_to(a.yaw, 1000.0))},\"pitch\":${num(round_to(a.pitch, 1000.0))},\"hp\":${num(a.hp.round())},\"armor\":${num(a.armor.round())},\"alive\":${a.alive},\"crouching\":${a.crouching},\"weapon\":\"${a.weapon.kind.generic_name()}\",\"ammo\":${a.weapon.ammo}")
+        r.frames.push_str(",\"reloading\":${a.weapon.is_reloading()},\"intent\":\"${d.intent.label()}\",\"latency_us\":${d.latency_us},\"target_id\":${json_id(d.target)},\"kills\":${a.stats.kills},\"deaths\":${a.stats.deaths}}")
+    }
+    r.frames.push_str("]}")
+
+    // A tick whose expired tracers outnumber its new ones shows no new shots, as in the Rust version.
+    for i in r.tracers_before..std.num.max(r.tracers_before, sim.tracers.len()) {
+        let t = sim.tracers[i]
+        let shooter: u64 = 0
+        let best = std.f32.MAX
+        for a in sim.agents {
+            let dx = a.pos.x - t.start.x
+            let dz = a.pos.z - t.start.z
+            let d = dx * dx + dz * dz
+            if d < best {
+                best = d
+                shooter = a.id
+            }
+        }
+        if !r.shots.is_empty() { r.shots.push_byte(',') }
+        r.shots.push_str("{\"tick\":${sim.tick},\"time\":$time,\"shooter_id\":$shooter,\"start\":${json_vec(round_vec(t.start))},\"end\":${json_vec(round_vec(t.end))},\"color\":${json_rgb(t.color)},\"weapon\":\"${sim.agents[shooter].weapon.kind.generic_name()}\"}")
+    }
+    r.tracers_before = sim.tracers.len()
+
+    for k in kills {
+        if !r.kills.is_empty() { r.kills.push_byte(',') }
+        r.kills.push_str("{\"tick\":${k.tick},\"time\":${num(round_to(k.time, 1000.0))},\"killer_id\":${k.killer},\"killer_name\":\"${operator(k.killer, r.targets).name}\",\"victim_id\":${k.victim},\"victim_name\":\"${operator(k.victim, r.targets).name}\",\"weapon\":\"${k.weapon.generic_name()}\",\"headshot\":${k.headshot},\"zone\":\"${k.zone.generic_name()}\",\"latency_us\":${last[k.killer].latency_us}}")
+    }
+}
+
+priv fn Replay.analytics(r: Replay, a: AgentState) -> str {
+    let o = operator(a.id, r.targets)
+    let s = a.stats
+    let sorted = r.latencies[a.id].clone()
+    sorted.sort()
+    let n = sorted.len()
+    let mean: f32 = 0.0
+    let p50: f32 = 0.0
+    let p95: f32 = 0.0
+    if n > 0 {
+        let sum: u64 = 0
+        for l in sorted { sum += l }
+        mean = (sum.to_f64() / n.to_f64() / 1000.0).to_f32()
+        p50 = sorted[n / 2].to_f32() / 1000.0
+        p95 = sorted[std.num.min(n * 95 / 100, n - 1)].to_f32() / 1000.0
+    }
+    let kd = if s.deaths == 0 { s.kills.to_f32() } else { s.kills.to_f32() / s.deaths.to_f32() }
+    let hs: f32 = if s.kills == 0 { 0.0 } else { s.headshots.to_f32() * 100.0 / s.kills.to_f32() }
+    let acc: f32 = if s.shots_fired == 0 { 0.0 } else { s.hits.to_f32() * 100.0 / s.shots_fired.to_f32() }
+    let counts: Vec<str> = []
+    for i in 0..7u64 { if r.intents[a.id][i] > 0 { counts.push("\"${INTENTS[i].label()}\":${r.intents[a.id][i]}") } }
+    let who = "{\"id\":${a.id},\"name\":\"${o.name}\",\"role\":\"${o.role}\",\"model\":${quoted(r.models[a.id])}"
+    let score = "\"kills\":${s.kills},\"deaths\":${s.deaths},\"kd\":${num(round_to(kd, 100.0))},\"headshots\":${s.headshots},\"hs_pct\":${num(round_to(hs, 10.0))},\"shots_fired\":${s.shots_fired},\"hits\":${s.hits},\"accuracy_pct\":${num(round_to(acc, 10.0))},\"damage_dealt\":${num(s.damage_dealt.round())}"
+    "$who,$score,\"mean_latency_ms\":${num(round_to(mean, 1000.0))},\"p50_latency_ms\":${num(round_to(p50, 1000.0))},\"p95_latency_ms\":${num(round_to(p95, 1000.0))},\"intent_counts\":{${std.text.join(counts, ",")}}}"
+}
+
+/// Replaces the file in one step, so a viewer never reads half of it.
+pub fn Replay.write(r: Replay, sim: Simulation, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(r.frames.len() + r.shots.len() + r.kills.len() + 32768)
+    out.push_str("{\"version\":1,\"title\":\"TACTICAL AI ARENA\",\"tick_rate\":${r.tick_rate},\"duration\":${num(sim.time)}${r.head}")
+    out.push_bytes(r.frames)
+    out.push_str("],\"shots\":[")
+    out.push_bytes(r.shots)
+    out.push_str("],\"kills\":[")
+    out.push_bytes(r.kills)
+    let rows: Vec<str> = [r.analytics(a) for a in sim.agents]
+    out.push_str("],\"analytics\":[${std.text.join(rows, ",")}]${r.extra}}")
+    let tmp = "$path.tmp"
+    save(tmp, out)?
+    std.sys.Fs.rename(tmp, path)?
+}

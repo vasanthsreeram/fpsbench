@@ -1,0 +1,260 @@
+namespace fpsbench
+
+/// Where the slow brain gets its advice.
+pub enum Coach {
+    /// Nobody: the harness stays as it is.
+    Off
+    Model { endpoint: str, model: str, kh_item: Option<str>, vision: bool }
+    /// Answers for tests, given in turn after a delay.
+    Script { replies: Vec<str>, delay_ms: u64 }
+}
+
+/// What made an agent ask, kept until the answer arrives.
+priv struct Trigger { tick: u64, time: f32, reason: str, summary: str }
+
+@derive(Copy)
+pub struct CoachStats {
+    sent: u32 = 0
+    dropped_busy: u32 = 0
+    calls: u32 = 0
+    applied: u32 = 0
+    failed: u32 = 0
+    total_ms: u64 = 0
+    usage: Usage = Usage {}
+}
+
+pub fn CoachStats.average_ms(s: CoachStats) -> u64 { if s.calls == 0 { 0 } else { s.total_ms / s.calls.to_u64() } }
+
+/// A fast brain that acts every tick, and a slow one, a language model, that now and then changes
+/// how the fast one plays.
+pub struct Brain {
+    priv id: u64
+    priv fast: FastBrain
+    priv coach: Coach
+    pub harness: Harness = Harness {}
+    pub order: Order = Order {}
+    pub version: u64 = 0
+    priv interval: f32
+    priv cooldown: f32
+    priv window: u64
+    priv log: str
+    priv verbose: bool = true
+    pub stats: CoachStats = CoachStats {}
+    priv recent: Vec<str> = []
+    /// The question a worker has now.
+    priv asked: Option<Trigger> = .None
+    /// The one question that waits for it.
+    priv next: Vec<(Trigger, Ask)> = []
+    priv script_at: u64 = 0
+    priv samples: Vec<str> = []
+    priv sampled_at: f32 = -10.0
+    priv asked_time: f32 = -100.0
+    priv deaths: u32 = 0
+    priv kills: u32 = 0
+    priv death_streak: u32 = 0
+    priv kill_streak: u32 = 0
+    priv last_kill: f32 = 0.0
+    priv dist_sum: f32 = 0.0
+    priv dist_count: u32 = 0
+    /// Fights under 9 m, under 18 m and beyond.
+    priv fights: [u32; 3] = [0; 3]
+}
+
+pub fn Brain.new(id: u64, seed: u64, start_wp: u64, move coach: Coach, interval: f32 = 12.0, cooldown: f32 = 5.0, window: u64 = 6, log: str = "", verbose: bool = true) -> Brain {
+    Brain {
+        id, fast: FastBrain.new(seed, start_wp), coach, interval: interval.max(1.0), cooldown: cooldown.max(0.5),
+        window: std.num.clamp(window, 1, 32), log: log.clone(), verbose
+    }
+}
+
+pub fn Brain.enabled(b: Brain) -> bool { !(b.coach is .Off) }
+pub fn Brain.model(b: Brain) -> str { match b.coach { .Off => "static-s1", .Model { model, .. } => model.clone(), .Script { .. } => "mock-s2" } }
+pub fn Brain.label(b: Brain) -> str { if b.enabled() { "two-brain:${b.model()}" } else { "static-s1" } }
+pub fn Brain.wants_frame(b: Brain) -> bool { b.coach is .Model { vision, .. } && vision }
+/// Whether an answer is still on its way.
+pub fn Brain.waiting(b: Brain) -> bool { b.asked.is_some() }
+
+pub fn Brain.decide(mut b: Brain, sim: Simulation, jpeg: [u8], asks: std.sync.Channel<Ask>) -> AgentAction needs { Libm } {
+    if b.enabled() { b.watch(sim, jpeg, asks) }
+    b.fast.decide(sim, b.id, b.harness, b.order)
+}
+
+/// Follows the match, and asks for advice after a death, on a kill streak or after a while.
+priv fn Brain.watch(mut b: Brain, sim: Simulation, jpeg: [u8], asks: std.sync.Channel<Ask>) {
+    let me: view AgentState = sim.agents[b.id]
+    let seen: u32 = 0
+    let nearest: Option<f32> = .None
+    for o in sim.agents {
+        if o.id == b.id || !o.alive || !sim.can_see(b.id, o.id) { continue }
+        let d = me.pos.dist(o.pos)
+        seen += 1
+        nearest = .Some(if nearest is .Some(n) { n.min(d) } else { d })
+        if seen == 1 {
+            b.dist_sum += d
+            b.dist_count += 1
+            b.fights[if d < 9.0 { 0 } else if d < 18.0 { 1 } else { 2u64 }] += 1
+        }
+    }
+    let died = me.stats.deaths > b.deaths
+    let killed = me.stats.kills > b.kills
+    if died || killed || sim.time - b.sampled_at >= 1.5 { b.sample(sim, me, seen, nearest) }
+
+    let reason = ""
+    if died {
+        b.deaths = me.stats.deaths
+        b.death_streak += 1
+        b.kill_streak = 0
+        reason = if b.death_streak >= 2 { "death_streak" } else { "death" }
+    }
+    if killed {
+        b.kills = me.stats.kills
+        b.kill_streak += 1
+        b.death_streak = 0
+        b.last_kill = sim.time
+        if b.kill_streak >= 3 && reason.is_empty() { reason = "kill_streak" }
+    }
+    let waited = sim.time - b.asked_time
+    if reason.is_empty() && sim.time >= 4.0 && waited >= b.interval { reason = if sim.time - b.last_kill >= 16.0 { "drought" } else { "periodic" } }
+    if reason.is_empty() || waited < b.cooldown { return }
+    if !b.next.is_empty() {
+        b.stats.dropped_busy += 1
+        return
+    }
+    let t = Trigger { tick: sim.tick, time: sim.time, summary: b.summary(sim, me), reason: reason.clone() }
+    let ask = b.question(sim, me, reason, jpeg)
+    b.asked_time = sim.time
+    b.stats.sent += 1
+    if b.asked.is_none() {
+        b.asked = .Some(move t)
+        let _ = asks.send(move ask)
+    } else { b.next.push((move t, move ask)) }
+}
+
+priv fn tenth(x: f32) -> str { num(round_to(x, 10.0)) }
+
+priv fn Brain.sample(mut b: Brain, sim: Simulation, me: AgentState, seen: u32, nearest: Option<f32>) {
+    b.sampled_at = sim.time
+    let near = if nearest is .Some(d) { tenth(d) } else { "null" }
+    b.samples.push("{\"airborne\":${!me.grounded},\"damage\":${num(me.stats.damage_dealt.round())},\"deaths\":${me.stats.deaths},\"hp\":${num(me.hp.round())},\"kills\":${me.stats.kills},\"nearest_enemy_m\":$near,\"speed\":${tenth(me.speed())},\"t\":${tenth(sim.time)},\"visible_enemies\":$seen,\"weapon\":\"${me.weapon.kind.id()}\",\"zone\":\"${zone_at(me.pos.x, me.pos.z).id()}\"}")
+    if b.samples.len() > b.window { b.samples = b.samples.slice(b.samples.len() - b.window, b.samples.len()) }
+}
+
+/// Kills per death, headshots per 100 kills and hits per 100 shots.
+priv fn rates(s: AgentStats) -> (f32, f32, f32) {
+    let kd = if s.deaths == 0 { s.kills.to_f32() } else { s.kills.to_f32() / s.deaths.to_f32() }
+    let hs: f32 = if s.kills > 0 { s.headshots.to_f32() / s.kills.to_f32() * 100.0 } else { 0.0 }
+    let hit: f32 = if s.shots_fired > 0 { s.hits.to_f32() / s.shots_fired.to_f32() * 100.0 } else { 0.0 }
+    (kd, hs, hit)
+}
+
+priv fn Brain.fight_dist(b: Brain) -> f32 { if b.dist_count > 0 { b.dist_sum / b.dist_count.to_f32() } else { 13.0 } }
+
+priv fn Brain.summary(b: Brain, sim: Simulation, me: AgentState) -> str {
+    let s = me.stats
+    let (kd, hs, hit) = rates(s)
+    let dpm = if sim.time > 1.0 { s.damage_dealt * (60.0 / sim.time) } else { s.damage_dealt }
+    "t=${fixed(sim.time, 1)}s K/D=${s.kills}/${s.deaths}(${fixed(kd, 2)}) HS=${fixed(hs, 0)}% Hit=${fixed(hit, 0)}% DPM=${fixed(dpm, 0)} dist=${fixed(b.fight_dist(), 1)}m wp=${me.weapon.kind.id()} zone=${zone_at(me.pos.x, me.pos.z).id()}"
+}
+
+priv fn Brain.question(mut b: Brain, sim: Simulation, me: AgentState, reason: str, jpeg: [u8]) -> Ask {
+    let s = me.stats
+    let (kd, hs, hit) = rates(s)
+    let deaths: Vec<str> = []
+    let kills: Vec<str> = []
+    for i in 0..sim.killfeed.len() {
+        let k = sim.killfeed[sim.killfeed.len() - 1 - i]
+        let what = "\"weapon\":\"${k.weapon.id()}\",\"zone\":\"${k.zone.id()}\"}"
+        if k.victim == b.id && deaths.len() < 4 { deaths.push("{\"headshot\":${k.headshot},\"killer\":\"${agent_name(k.killer)}\",\"time\":${tenth(k.time)},$what") }
+        if k.killer == b.id && kills.len() < 4 { kills.push("{\"headshot\":${k.headshot},\"time\":${tenth(k.time)},\"victim\":\"${agent_name(k.victim)}\",$what") }
+    }
+    let others: Vec<str> = []
+    for a in sim.agents {
+        if a.id != b.id { others.push("{\"deaths\":${a.stats.deaths},\"kills\":${a.stats.kills},\"name\":\"${agent_name(a.id)}\",\"weapon\":\"${a.weapon.kind.id()}\",\"zone\":\"${zone_at(a.pos.x, a.pos.z).id()}\"}") }
+    }
+    let agent = "{\"armor\":${num(me.armor.round())},\"hp\":${num(me.hp.round())},\"name\":\"${agent_name(b.id)}\",\"role\":\"${agent_role(b.id)}\",\"weapon\":\"${me.weapon.kind.id()}\",\"zone\":\"${zone_at(me.pos.x, me.pos.z).id()}\"}"
+    let stats = "{\"avg_fight_dist_m\":${tenth(b.fight_dist())},\"damage_dealt\":${num(s.damage_dealt.round())},\"deaths\":${s.deaths},\"fights_close_mid_long\":[${b.fights[0]},${b.fights[1]},${b.fights[2]}],\"headshots\":${s.headshots},\"hit_pct\":${num(hit.round())},\"hs_pct\":${num(hs.round())},\"kd\":${num(round_to(kd, 100.0))},\"kills\":${s.kills}}"
+    let now = "\"agent\":$agent,\"current_s1_config\":${b.harness.json()},\"current_tactical_context\":${b.order.json()},\"match_time_s\":${tenth(sim.time)}"
+    let past = "\"memory_frames\":[${std.text.join(b.samples, ",")}],\"memory_window_size\":${b.window},\"opponents\":[${std.text.join(others, ",")}],\"recent_deaths\":[${std.text.join(deaths, ",")}],\"recent_kills\":[${std.text.join(kills, ",")}]"
+    let text = "Live match telemetry:\n{$now,$past,\"remaining_s\":${tenth(sim.remaining())},\"stats\":$stats,\"trigger\":\"$reason\"}\nOutput ONLY a single JSON object patching S1 config/context to maximize kills and K/D."
+
+    let ask = Ask { agent: b.id, endpoint: "", kh_item: .None, purpose: "fpsbench two-brain system2 strategy update", timeout_secs: 20, body: "" }
+    match b.coach {
+        .Off => {},
+        .Model { endpoint, model, kh_item, vision } => {
+            let pictures: Vec<str> = []
+            if vision && jpeg.len() > 0 { pictures.push(picture_url(jpeg)) }
+            ask.endpoint = endpoint.clone()
+            ask.kh_item = kh_item.clone()
+            ask.body = chat_body(model, S2_SYSTEM_PROMPT, text, pictures, "0.2", 320)
+        },
+        .Script { replies, delay_ms } => {
+            ask.canned = .Some(replies[b.script_at % replies.len()].clone())
+            ask.delay_ms = delay_ms
+        },
+    }
+    b.script_at += 1
+    ask
+}
+
+/// Applies an answer, hands on the question that waited for it and says what changed.
+pub fn Brain.receive(mut b: Brain, a: Answer, asks: std.sync.Channel<Ask>) -> str needs { std.sys.Fs } {
+    let .Some(t) = b.asked.take() else { return "" }
+    while !b.next.is_empty() {
+        let (next, ask) = b.next.remove(0) catch { _ => break }
+        b.asked = .Some(move next)
+        let _ = asks.send(move ask)
+    }
+    b.stats.calls += 1
+    b.stats.total_ms += a.latency_ms
+    let error = ""
+    let changes: Vec<Change> = []
+    match a.reply {
+        .Err(e) => error = e.clone(),
+        .Ok(raw) => {
+            let scripted = b.coach is .Script { .. }
+            let text = if scripted { Result<str, str>.Ok(raw.clone()) } else { read_reply(raw) }
+            match text {
+                .Err(e) => error = e.clone(),
+                .Ok(s) => match move read_patch(b.harness, b.order, s) {
+                    .Err(e) => error = "patch parse error: $e",
+                    .Ok(r) => {
+                        let (harness, order, out) = move r
+                        b.harness = harness
+                        b.order = move order
+                        changes = move out
+                        b.version += 1
+                        b.stats.applied += 1
+                        if !scripted {
+                            let u = read_usage(raw)
+                            b.stats.usage = Usage { prompt: b.stats.usage.prompt + u.prompt, completion: b.stats.usage.completion + u.completion, total: b.stats.usage.total + u.total, cost: b.stats.usage.cost + u.cost }
+                        }
+                    },
+                },
+            }
+        },
+    }
+    let ok = error.is_empty()
+    if !ok { b.stats.failed += 1 }
+    let rationale = if ok { b.order.rationale.clone() } else { "" }
+    let rows: Vec<str> = ["{\"field\":\"${c.field}\",\"old\":${quoted(c.old)},\"new\":${quoted(c.new)}}" for c in changes]
+    let event = "{\"timestamp_sim_secs\":${num(t.time)},\"tick\":${t.tick},\"trigger\":\"${t.reason}\",\"telemetry_summary\":${quoted(t.summary)},\"latency_ms\":${a.latency_ms},\"parsed_ok\":$ok,\"diff\":[${std.text.join(rows, ",")}],\"rationale\":${quoted(rationale)},\"error\":${if ok { "null" } else { quoted(error) }},\"new_version\":${b.version}}"
+    if !b.log.is_empty() { let _ = try append(b.log, "$event\n") }
+    b.recent.push(move event)
+    if b.recent.len() > 16 { b.recent = b.recent.slice(b.recent.len() - 16, b.recent.len()) }
+    if !b.verbose { return "" }
+    if !ok { return "[S2 FAIL t=${fixed(t.time, 1)}s trig=${t.reason} ${a.latency_ms}ms] err=${quoted(error)}\n" }
+    let list: Vec<str> = ["${c.field}:${c.old}->${c.new}" for c in changes]
+    "[S2 v${b.version} t=${fixed(t.time, 1)}s trig=${t.reason} ${a.latency_ms}ms] ${if list.is_empty() { "no-op" } else { std.text.join(list, ", ") }} | $rationale | ${t.summary}\n"
+}
+
+/// What the live page and the summary show of a brain.
+pub fn Brain.json(b: Brain) -> str {
+    let s = b.stats
+    let stats = "{\"enabled\":${b.enabled()},\"model\":${quoted(b.model())},\"memory_window\":${b.window},\"triggers_sent\":${s.sent},\"triggers_dropped_busy\":${s.dropped_busy},\"calls\":${s.calls},\"valid_reconfigs\":${s.applied},\"failed_calls\":${s.failed},\"total_latency_ms\":${s.total_ms},\"avg_latency_ms\":${s.average_ms()},\"prompt_tokens\":${s.usage.prompt},\"completion_tokens\":${s.usage.completion},\"total_tokens\":${s.usage.total},\"cost_usd\":${num64(s.usage.cost)}}"
+    "{\"agent_id\":${b.id},\"version\":${b.version},\"config\":${b.harness.json()},\"context\":${b.order.json()},\"stats\":$stats,\"recent_decisions\":[${std.text.join(b.recent, ",")}]}"
+}
+
+pub fn Brain.report(b: Brain) -> str {
+    let s = b.stats
+    "\nTWO-BRAIN [agent ${b.id}]: enabled=${b.enabled()} model=${b.model()} version=${b.version} calls=${s.calls} valid_reconfigs=${s.applied} failed=${s.failed} avg_latency=${s.average_ms()}ms directive=${b.order.directive}\n"
+}

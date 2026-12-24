@@ -1,0 +1,10 @@
+/// `fpsbench`: a repeatable five-player shooter arena for testing AI agents, written in Blood.
+Package {
+    name: "fpsbench"
+    version: "0.2.0"
+    entry: "fpsbench.main"
+    src: "src"
+    toolchain: "0.0.22"
+    ffi: Ffi { symbols: ["atanf", "atan2f", "__sincosf_stret", "sincosf"] }
+    deps: [Dep { name: "image", source: .Blood }]
+}

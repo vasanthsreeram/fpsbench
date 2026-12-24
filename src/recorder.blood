@@ -1,0 +1,162 @@
+namespace fpsbench
+
+/// A file that grows. It keeps up to 64 KB back, so a match doesn't touch the disk for every line.
+pub struct Log { priv path: str, priv waiting: std.bytes.Bytes }
+
+const LOG_BYTES: u64 = 65536
+
+pub fn Log.create(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
+    save(path, [])?
+    Log { path: path.clone(), waiting: std.bytes.Bytes.new() }
+}
+
+pub fn Log.write(mut l: Log, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    l.waiting.push_bytes(data)
+    if l.waiting.len() >= LOG_BYTES { l.flush()? }
+}
+
+pub fn Log.line(mut l: Log, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    l.waiting.push_str(text)
+    l.write("\n")?
+}
+
+pub fn Log.flush(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append(l.path, l.waiting)?
+    l.waiting.clear()
+}
+
+pub fn append(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Writes a file without waiting for the disk, as `std.sys.Fs.write` would. A match writes many.
+pub fn save(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn Canvas.image(c: Canvas) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(c.width * c.height * 4)
+    for i in 0..c.width * c.height {
+        pixels.push(c.rgb[i * 3])
+        pixels.push(c.rgb[i * 3 + 1])
+        pixels.push(c.rgb[i * 3 + 2])
+        pixels.push(255)
+    }
+    image.Image { w: c.width.to_u32(), h: c.height.to_u32(), pixels }
+}
+
+/// Full color detail from quality 90 up, and half of it below, like the Rust version's encoder.
+pub fn Canvas.jpeg(c: Canvas, quality: u32) -> Vec<u8> {
+    let img = c.image()
+    if quality >= 90 { image.jpeg_encode(img, quality) ?? [] } else { image.jpeg_encode_420(img, quality) ?? [] }
+}
+
+pub fn Canvas.png(c: Canvas) -> Vec<u8> { image.png_encode(c.image()) ?? [] }
+
+const MAX_SAMPLES: u64 = 24
+
+/// Writes what the agents saw and did: one video stream each, sample pictures and logs.
+pub struct Recorder {
+    priv dir: str
+    priv ticks: Log
+    priv decisions: Log
+    priv index: Log
+    priv streams: Vec<Log>
+    priv offsets: Vec<u64>
+    pub stream_paths: Vec<str>
+    pub samples: Vec<str> = []
+}
+
+pub fn Recorder.create(dir: str, agents: u64) -> Recorder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pov = std.path.join(dir, "pov")
+    std.sys.Fs.make_dir_all(pov)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "samples"))?
+    let streams: Vec<Log> = []
+    let paths: Vec<str> = []
+    let offsets: Vec<u64> = []
+    for i in 0..agents {
+        let path = std.path.join(pov, "agent_${i}_${std.text.ascii_lower_str(agent_name(i))}.mjpeg")
+        streams.push(Log.create(path)?)
+        paths.push(path)
+        offsets.push(0)
+    }
+    Recorder {
+        dir: dir.clone(), ticks: Log.create(std.path.join(dir, "replay.jsonl"))?, decisions: Log.create(std.path.join(dir, "decisions.jsonl"))?,
+        index: Log.create(std.path.join(pov, "index.jsonl"))?, streams, offsets, stream_paths: paths
+    }
+}
+
+pub fn json_kill(k: KillEvent) -> str {
+    "{\"tick\":${k.tick},\"time\":${num(k.time)},\"killer_id\":${k.killer},\"killer_name\":\"${agent_name(k.killer)}\",\"victim_id\":${k.victim},\"victim_name\":\"${agent_name(k.victim)}\",\"weapon\":\"${k.weapon.id()}\",\"headshot\":${k.headshot},\"zone\":\"${k.zone.id()}\"}"
+}
+
+pub fn json_action(a: AgentAction) -> str {
+    let gun = if a.switch_weapon is .Some(w) { quoted(w) } else { "null" }
+    let ability = if a.cast_ability is .Some(n) { "$n" } else { "null" }
+    "{\"move_forward\":${num(a.move_forward)},\"move_right\":${num(a.move_right)},\"yaw_delta\":${num(a.yaw_delta)},\"pitch_delta\":${num(a.pitch_delta)},\"shoot\":${a.shoot},\"reload\":${a.reload},\"switch_weapon\":$gun,\"cast_ability\":$ability,\"crouch\":${a.crouch},\"walk\":${a.walk},\"jump\":${a.jump}}"
+}
+
+/// The state after a tick, and who died in it.
+pub fn Recorder.tick(mut r: Recorder, sim: Simulation, kills: [KillEvent]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<str> = []
+    for a in sim.agents {
+        rows.push("{\"id\":${a.id},\"name\":\"${agent_name(a.id)}\",\"alive\":${a.alive},\"pos\":${json_vec(a.pos)},\"yaw\":${num(a.yaw)},\"pitch\":${num(a.pitch)},\"hp\":${num(a.hp)},\"armor\":${num(a.armor)},\"weapon\":\"${a.weapon.kind.id()}\",\"ammo\":${a.weapon.ammo},\"zone\":\"${zone_at(a.pos.x, a.pos.z).id()}\",\"kills\":${a.stats.kills},\"deaths\":${a.stats.deaths},\"headshots\":${a.stats.headshots}}")
+    }
+    let deaths: Vec<str> = []
+    for k in kills { deaths.push(json_kill(k)) }
+    r.ticks.line("{\"tick\":${sim.tick},\"time\":${num(sim.time)},\"agents\":[${std.text.join(rows, ",")}],\"new_kills\":[${std.text.join(deaths, ",")}]}")?
+}
+
+pub fn Recorder.decision(mut r: Recorder, d: Decision, model: str, act: AgentAction) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = if d.target is .Some(t) { "\"${agent_name(t)}\"" } else { "null" }
+    let who = "{\"tick\":${d.tick},\"time\":${num(d.time)},\"agent_id\":${d.agent},\"agent\":\"${agent_name(d.agent)}\",\"model\":${quoted(model)},\"intent\":\"${d.intent.id()}\",\"target_id\":${json_id(d.target)},\"target\":$target,\"latency_us\":${d.latency_us}"
+    r.decisions.line("$who,\"hp\":${num(d.hp)},\"armor\":${num(d.armor)},\"kills\":${d.kills},\"deaths\":${d.deaths},\"weapon\":\"${d.weapon.name()}\",\"ammo\":${d.ammo},\"action\":${json_action(act)}}")?
+}
+
+pub fn Recorder.frame(mut r: Recorder, sim: Simulation, agent: u64, jpeg: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = r.offsets[agent]
+    r.streams[agent].write(jpeg)?
+    r.offsets[agent] += jpeg.len()
+    r.index.line("{\"tick\":${sim.tick},\"time\":${num(sim.time)},\"agent_id\":$agent,\"offset\":$at,\"len\":${jpeg.len()}}")?
+}
+
+/// Saves a picture, until there are 24.
+pub fn Recorder.sample(mut r: Recorder, tag: str, agent: u64, tick: u64, c: Canvas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.samples.len() >= MAX_SAMPLES { return }
+    let number = ""
+    std.text.push_u64_pad_start(mut number, tick, 4, std.text.Char('0'))
+    let path = std.path.join(std.path.join(r.dir, "samples"), "agent_${agent}_${std.text.ascii_lower_str(agent_name(agent))}_${tag}_t$number.png")
+    save(path, c.png())?
+    r.samples.push(path)
+}
+
+pub fn Recorder.finish(mut r: Recorder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.ticks.flush()?
+    r.decisions.flush()?
+    r.index.flush()?
+    for s in mut r.streams { s.flush()? }
+}
+
+/// The script that turns a broadcast into an MP4 on the computer that has the encoder.
+pub fn encode_script(fps: u32, frames: u64) -> str {
+    let secs = frames.to_f64() / std.num.max(fps, 1).to_f64()
+    let picks = "${fixed64(secs * 0.2, 2)} ${fixed64(secs * 0.5, 2)} ${fixed64(secs * 0.8, 2)}"
+    ENCODE_SCRIPT.replace("{fps}", "$fps").replace("{picks}", picks)
+}
+
+const ENCODE_SCRIPT: str = r#"#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+RUN="$(basename "$HERE")"
+HOST="${VAL_ARENA_ENCODE_HOST:-hcserver}"
+RDIR="fpsbench-renders/$RUN"
+ssh "$HOST" "mkdir -p $RDIR"
+rsync -a "$HERE/broadcast.mjpeg" "$HOST:$RDIR/"
+ssh "$HOST" "export PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH; cd $RDIR && ffmpeg -y -loglevel error -f mjpeg -framerate {fps} -i broadcast.mjpeg -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r {fps} -movflags +faststart broadcast_1080p{fps}.mp4 && i=1 && for t in {picks}; do ffmpeg -y -loglevel error -ss \$t -i broadcast_1080p{fps}.mp4 -frames:v 1 keyframe_\$i.png; i=\$((i+1)); done && ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of compact broadcast_1080p{fps}.mp4"
+rsync -a "$HOST:$RDIR/broadcast_1080p{fps}.mp4" "$HOST:$RDIR/keyframe_*.png" "$HERE/"
+echo "$HERE/broadcast_1080p{fps}.mp4"
+"#

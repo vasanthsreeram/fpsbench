@@ -1,0 +1,443 @@
+namespace fpsbench
+
+// The practice range. Three targets pop up, one color is called, and the model says how far to turn
+// and how high to aim. The game runs on for exactly as long as the model thought, and only then the
+// shot goes off. So a hit takes good aim, a fast answer, and a guess at where the target will be.
+
+priv struct TargetLook { name: str, color: [u8; 3] }
+
+const TARGETS: [TargetLook; 3] = [TargetLook { name: "ORANGE", color: [245, 158, 11] }, TargetLook { name: "GREEN", color: [34, 197, 94] }, TargetLook { name: "PURPLE", color: [168, 85, 247] }]
+
+@derive(Copy, Eq)
+priv enum Drill { Standing, Walking, Running, Zigzag }
+
+const DRILLS: [Drill; 4] = [.Standing, .Walking, .Running, .Zigzag]
+
+priv fn Drill.name(d: Drill) -> str { match d { .Standing => "standing", .Walking => "walking", .Running => "running", .Zigzag => "zigzag" } }
+
+/// Ticks a second, and how long the parts of a call last in ticks.
+const RANGE_RATE: u32 = 60
+const SETTLE: u64 = 36
+const AFTER: u64 = 30
+const DOWN: u64 = 21
+/// The targets are gone after this many seconds, so later shots miss.
+const PATIENCE: f32 = 3.0
+
+/// Where the player stands, and the three levels the targets run on: how far away and how high.
+const STAND: Vec3 = Vec3 { x: 12.0, y: 0.0, z: 4.0 }
+const LANES: [(f32, f32); 3] = [(10.0, 0.0), (15.0, 2.0), (20.0, 4.7)]
+/// The turns and heights a model can pick, in whole degrees.
+const TURN_MAX: i32 = 35
+const LOW: i32 = -8
+const HIGH: i32 = 18
+
+priv struct Runner { lane: u64, x: f32, v: f32, zigzag: bool, flip: f32, rng: Rng }
+
+/// One call: the runners in the order of their colors, and which color to shoot.
+priv struct Call { drill: Drill, runners: Vec<Runner>, target: u64, seed: u64 }
+
+/// What a player does with a call.
+priv struct Click { turn: f32 = 0.0, height: f32 = 0.0, ms: f64 = 0.0, tokens: u64 = 0, error: str = "" }
+
+priv struct Shot { hit: Option<u64>, right: bool, right_at_once: bool, off_deg: f32 }
+
+priv fn Runner.advance(mut r: Runner, dt: f32) {
+    if r.v == 0.0 { return }
+    let edge = LANES[r.lane].0 * 0.36
+    if r.zigzag {
+        r.flip -= dt
+        if r.flip <= 0.0 {
+            r.v = -r.v
+            r.flip = r.rng.range(0.4, 0.9)
+        }
+    }
+    r.x += r.v * dt
+    if r.x.abs() > edge {
+        r.x = r.x.clamp(-edge, edge)
+        r.v = -r.v
+    }
+}
+
+priv fn Runner.pos(r: Runner) -> Vec3 { vec3(STAND.x + r.x, LANES[r.lane].1, STAND.z + LANES[r.lane].0) }
+
+/// The point to aim at: the chest.
+priv fn Runner.chest(r: Runner) -> Vec3 { r.pos().add(vec3(0.0, 1.0, 0.0)) }
+
+/// The same calls for every player with this seed.
+priv fn make_calls(seed: u64, count: u64) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for i in 0..count {
+        let rng = Rng.new(seed_for(seed, i))
+        let drill = DRILLS[i * 4 / count]
+        let lanes: Vec<u64> = [0, 1, 2]
+        for k in 1..3u64 { lanes.swap(k, rng.below(k + 1)) }
+        let runners: Vec<Runner> = []
+        for k in 0..3u64 {
+            let speed: f32 = match drill { .Standing => 0.0, .Walking => rng.range(1.5, 2.5), .Running => rng.range(4.0, 5.4), .Zigzag => rng.range(3.5, 5.0) }
+            let edge = LANES[lanes[k]].0 * 0.36
+            runners.push(Runner { lane: lanes[k], x: rng.range(-edge, edge), v: if rng.unit() < 0.5 { -speed } else { speed }, zigzag: drill == .Zigzag, flip: rng.range(0.4, 0.9), rng: Rng.new(rng.next()) })
+        }
+        out.push(Call { drill, runners, target: rng.below(3), seed: rng.next() })
+    }
+    out
+}
+
+priv fn range_map() -> HavenMap {
+    let concrete: [u8; 3] = [196, 186, 168]
+    let b: Vec<WorldBox> = []
+    add_wall(mut b, 0.0, 0.0, 0.6, 30.0, 8.0, concrete)
+    add_wall(mut b, 23.4, 0.0, 24.0, 30.0, 8.0, concrete)
+    add_wall(mut b, 0.6, 0.0, 23.4, 0.6, 8.0, concrete)
+    add_wall(mut b, 0.6, 28.0, 23.4, 30.0, 10.5, concrete)
+    // The two upper levels, with a bright edge.
+    for lane in 1..3u64 {
+        let (far, high) = LANES[lane]
+        let z0 = STAND.z + far - 1.0
+        b.push(WorldBox { min: vec3(0.6, 0.0, z0), max: vec3(23.4, high, if lane == 1 { STAND.z + LANES[2].0 - 1.0 } else { 28.0 }), color: [150, 146, 140], material: .Platform, solid: true })
+        add_trim(mut b, 0.6, high - 0.14, z0 - 0.04, 23.4, high - 0.04, z0, [72, 168, 255])
+    }
+    // The counter in front of the player.
+    add_wall(mut b, 8.4, 5.2, 15.6, 5.6, 0.95, [92, 96, 104])
+    add_crate(mut b, 2.0, 5.0, 3.6, 6.6, 1.5, false)
+    add_crate(mut b, 20.2, 5.0, 21.8, 6.6, 1.5, true)
+    HavenMap { name: "PRACTICE RANGE", width: 24.0, depth: 30.0, boxes: b, spawns: [], waypoints: [] }
+}
+
+priv fn range_sim() -> Simulation {
+    let sim = Simulation.new(4, 1000000.0, RANGE_RATE, 1)
+    sim.map = range_map()
+    sim.force_weapon(.Vandal)
+    sim.agents[0].pos = STAND
+    for i in 1..4u64 { sim.agents[i].look.primary = TARGETS[i - 1].color }
+    for a in mut sim.agents { a.spawn_shield = 0.0 }
+    sim
+}
+
+priv fn place(mut sim: Simulation, c: Call) {
+    for i in 0..3u64 {
+        let r: view Runner = c.runners[i]
+        sim.agents[i + 1].pos = r.pos()
+        sim.agents[i + 1].vel = vec3(r.v, 0.0, 0.0)
+        // Runners look where they go, and the others at the player.
+        sim.agents[i + 1].yaw = if r.v == 0.0 { PI } else if r.v > 0.0 { PI / 2.0 } else { -PI / 2.0 }
+        sim.agents[i + 1].grounded = true
+    }
+}
+
+priv fn stand_up(mut sim: Simulation, c: Call) {
+    for i in 1..4u64 {
+        sim.agents[i].alive = true
+        sim.agents[i].hp = 1.0
+        sim.agents[i].armor = 0.0
+        sim.agents[i].respawn_timer = 1000000.0
+    }
+    sim.agents[0].yaw = 0.0
+    sim.agents[0].pitch = 0.0
+    sim.agents[0].weapon = WeaponState.new(.Vandal)
+    sim.rng = Rng.new(c.seed)
+    place(mut sim, c)
+}
+
+/// The call as the player sees it when it has to decide.
+priv fn at_look(call: Call) -> Call {
+    let c = call.clone()
+    for _ in 0..SETTLE { for r in mut c.runners { r.advance(1.0 / RANGE_RATE.to_f32()) } }
+    c
+}
+
+/// Plays the calls with these clicks, and records it all for the viewer.
+priv fn play_calls(calls: Vec<Call>, clicks: Vec<Click>, mut replay: Replay) -> (Vec<Shot>, Simulation) needs { Libm } {
+    let sim = range_sim()
+    let shots: Vec<Shot> = []
+    let log: Vec<str> = []
+    let fallen: Vec<KillEvent> = []
+    for n in 0..calls.len() {
+        let c = calls[n].clone()
+        let click: view Click = clicks[n]
+        let wait = std.num.max((click.ms / 1000.0 * RANGE_RATE.to_f64()).round().to_u64(), 1)
+        let late = click.ms / 1000.0 > PATIENCE.to_f64() || !click.error.is_empty()
+        if late { wait = (PATIENCE * RANGE_RATE.to_f32()).to_u64() }
+        // The hand moves in the last tenth of a second.
+        let swing = std.num.min(wait, 6)
+        let shot_tick = SETTLE + wait
+        stand_up(mut sim, c)
+        let start = sim.time
+        let shot = Shot { hit: .None, right: false, right_at_once: false, off_deg: 0.0 }
+        for t in 1..shot_tick + AFTER + DOWN + 1 {
+            for r in mut c.runners { r.advance(sim.dt) }
+            place(mut sim, c)
+            let act = AgentAction {}
+            if !late && t > shot_tick - swing && t <= shot_tick {
+                act.yaw_delta = click.turn / swing.to_f32()
+                act.pitch_delta = click.height / swing.to_f32()
+                act.shoot = t == shot_tick
+            }
+            if t == shot_tick && !late {
+                let (yaw, pitch) = aim_error(sim.agents[0], c.runners[c.target].chest())
+                shot.off_deg = ((yaw - act.yaw_delta) * (yaw - act.yaw_delta) + (pitch - act.pitch_delta) * (pitch - act.pitch_delta)).sqrt()
+            }
+            let kills = sim.step([act])
+            place(mut sim, c)
+            for k in kills {
+                shot.hit = .Some(k.victim - 1)
+                shot.right = k.victim - 1 == c.target
+            }
+            if t == SETTLE && !late {
+                let dir = forward_from_angles(to_radians(click.turn), to_radians(click.height))
+                shot.right_at_once = sim.first_hit(0, sim.agents[0].eye(), dir, 60.0) is .Some(h) && h.victim - 1 == c.target
+            }
+            if t > shot_tick + AFTER {
+                for i in 1..4u64 { sim.agents[i].alive = false }
+                // Back to the middle for the next call.
+                sim.agents[0].yaw *= 0.8
+                sim.agents[0].pitch *= 0.8
+            }
+            for k in kills { fallen.push(k) }
+            if sim.tick % 2 == 0 {
+                let last: Vec<Decision> = []
+                for a in sim.agents {
+                    let intent: Intent = if !a.alive { .Dead } else if a.id > 0 { .Rotate } else if t < shot_tick { .Track } else { .Engage }
+                    last.push(Decision { tick: sim.tick, time: sim.time, agent: a.id, intent, target: if a.id == 0 { .Some(c.target + 1) } else { .None }, latency_us: if a.id == 0 { (click.ms * 1000.0).to_u64() } else { 0 }, hp: a.hp, armor: a.armor, kills: a.stats.kills, deaths: a.stats.deaths, weapon: a.weapon.kind, ammo: a.weapon.ammo })
+                }
+                replay.record(sim, last, fallen)
+                fallen.clear()
+            }
+        }
+        let look = start + SETTLE.to_f32() * sim.dt
+        log.push("{\"index\":$n,\"drill\":\"${c.drill.name()}\",\"start\":${num(round_to(start, 1000.0))},\"look\":${num(round_to(look, 1000.0))},\"shot\":${num(round_to(look + wait.to_f32() * sim.dt, 1000.0))},\"target_id\":${c.target + 1},\"hit\":${shot.right},\"hit_id\":${if shot.hit is .Some(h) { "${h + 1}" } else { "null" }},\"error_deg\":${num(round_to(shot.off_deg, 100.0))},\"latency_ms\":${num64(click.ms.round())}}")
+        shots.push(shot)
+    }
+    replay.extra = ",\"mode\":\"range\",\"calls\":[${std.text.join(log, ",")}]"
+    (shots, move sim)
+}
+
+priv fn turn_name(d: i32) -> str { if d < 0 { "left_${-d}" } else if d > 0 { "right_$d" } else { "straight" } }
+priv fn height_name(d: i32) -> str { if d < 0 { "down_${-d}" } else if d > 0 { "up_$d" } else { "level" } }
+priv fn turn_text(d: i32) -> str { if d == 0 { "Don't turn." } else { "Turn ${d.abs()} degrees ${if d < 0 { "left" } else { "right" }}." } }
+priv fn height_text(d: i32) -> str { if d == 0 { "Stay level." } else { "Aim ${d.abs()} degrees ${if d < 0 { "down" } else { "up" }}." } }
+
+/// What the player knows, in words. `delay` is how long its answers take, in seconds.
+priv fn range_text(c: Call, delay: f32, numbers: bool) -> str needs { Libm } {
+    let called = std.text.ascii_lower_str(TARGETS[c.target].name)
+    let out = "I'm playing a video game, on its aim training course. Three targets are up: orange, green and purple. I have one click and must hit the $called one."
+    if numbers {
+        let me = AgentState.new(0, STAND, 0.0)
+        for i in 0..3u64 {
+            let r: view Runner = c.runners[i]
+            let (yaw, pitch) = aim_error(me, r.chest())
+            let far = r.chest().dist(me.eye())
+            let pace = to_degrees(r.v.abs() / far)
+            let moves = if r.v == 0.0 { "It stands still." } else { "It moves to the ${if r.v > 0.0 { "right" } else { "left" }} at ${fixed(pace, 0)} degrees a second${if r.zigzag { ", and keeps changing direction" } else { "" }}." }
+            out.push(" The ${std.text.ascii_lower_str(TARGETS[i].name)} target is ${fixed(yaw.abs(), 1)} degrees to the ${if yaw < 0.0 { "left" } else { "right" }} of my crosshair and ${fixed(pitch.abs(), 1)} degrees ${if pitch < 0.0 { "below" } else { "above" }} it, ${fixed(far, 0)} m away. $moves")
+        }
+    } else { out.push(" The two pictures show my view 0.2 seconds ago and now. My crosshair is in the middle. The picture is 96 degrees wide and 64 degrees high, so near the middle 10 degrees are 8 percent of its width.") }
+    out.push(" My click counts ${fixed(delay, 2)} seconds from now, and the targets keep moving until then.")
+    out
+}
+
+priv fn range_option(p: Provider, name: str, text: str) -> str {
+    if p == .OpenAi { "{\"value\":\"$name\",\"description\":\"$text\"}" } else { "\"$name\":\"$text\"" }
+}
+
+priv fn range_body(p: Provider, model: str, text: str, called: str, pictures: Vec<str>) -> str {
+    let ask_turn = "How far must I turn so that my click hits the $called target when it counts?"
+    let ask_height = "How far up or down must I aim to hit the $called target?"
+    let turns: Vec<str> = []
+    let heights: Vec<str> = []
+    for d in -TURN_MAX..TURN_MAX + 1 { turns.push(range_option(p, turn_name(d), turn_text(d))) }
+    for d in LOW..HIGH + 1 { heights.push(range_option(p, height_name(d), height_text(d))) }
+    let (t, h) = (std.text.join(turns, ","), std.text.join(heights, ","))
+    let images = ""
+    if p == .OpenAi {
+        for x in pictures { images.push(",{\"type\":\"input_image\",\"image_url\":\"$x\"}") }
+        return "{\"model\":${quoted(model)},\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${quoted(text)}}$images]}],\"questions\":[{\"type\":\"choice\",\"name\":\"turn\",\"instructions\":\"$ask_turn\",\"choices\":[$t]},{\"type\":\"choice\",\"name\":\"height\",\"instructions\":\"$ask_height\",\"choices\":[$h]}]}"
+    }
+    let questions = "{\"turn\":{\"type\":\"choice\",\"instructions\":\"$ask_turn\",\"criteria\":{$t}},\"height\":{\"type\":\"choice\",\"instructions\":\"$ask_height\",\"criteria\":{$h}}}"
+    if p == .Gemini {
+        for x in pictures { images.push(",{\"type\":\"image\",\"mime_type\":\"image/jpeg\",\"data\":\"${x.replace("data:image/jpeg;base64,", "")}\"}") }
+        return "{\"model\":${quoted(model)},\"input\":[{\"type\":\"text\",\"text\":${quoted(text)}}$images],\"questions\":$questions}"
+    }
+    if !pictures.is_empty() { images = ",\"images\":[${std.text.join([quoted(x) for x in pictures], ",")}]" }
+    "{\"model\":${quoted(model)},\"state\":${quoted(text)}$images,\"questions\":$questions}"
+}
+
+priv fn picked(v: std.json.Value, name: str) -> str {
+    let .Some(a) = answer_named(v, name) else { return "" }
+    text_at(a, "choice") ?? (text_at(a, "value") ?? "")
+}
+
+const REFUSED: str = "the model refused"
+
+priv fn read_click(a: Answer) -> Click {
+    let raw = match a.reply { .Ok(raw) => raw.clone(), .Err(e) => return Click { error: cut(e, 200) } }
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return Click { error: "not JSON: ${cut(raw, 120)}" } }
+    let inner = unwrap_body(v)
+    let (turn, height) = (picked(inner, "turn"), picked(inner, "height"))
+    let refused = answer_named(inner, "turn") is .Some(t) && text_at(t, "type") == .Some("refusal")
+    let out = Click { ms: service_ms(v) ?? a.latency_ms.to_f64(), error: if refused { REFUSED.clone() } else { cut(raw, 200) } }
+    if inner.get_view("usage") is .Some(u) { out.tokens = whole_at(u, "total_tokens") ?? 0 }
+    for d in -TURN_MAX..TURN_MAX + 1 {
+        if turn_name(d) == turn {
+            out.turn = d.to_f32()
+            for h in LOW..HIGH + 1 {
+                if height_name(h) == height {
+                    out.height = h.to_f32()
+                    out.error = ""
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ask_click(q: Ask) -> Click needs { std.sys.Process, std.sys.Clock } {
+    let r = read_click(q.send())
+    for _ in 0..2 {
+        // Asking again after a refusal would only cost more questions.
+        if r.error.is_empty() || r.error == REFUSED { break }
+        std.sys.Clock.sleep(std.time.millis(2000))
+        r = read_click(q.send())
+    }
+    r
+}
+
+priv fn whole_degree(x: f32, lo: i32, hi: i32) -> f32 { x.round().clamp(lo.to_f32(), hi.to_f32()) }
+
+/// Aims without a model, to show what the scores mean.
+priv fn robot(c: Call, delay_ms: f64, leads: bool) -> Click needs { Libm } {
+    let seen = at_look(c)
+    let r: view Runner = seen.runners[c.target]
+    let at = r.chest()
+    if leads { at.x += r.v * (delay_ms / 1000.0).to_f32() }
+    let (yaw, pitch) = aim_error(AgentState.new(0, STAND, 0.0), at)
+    Click { turn: whole_degree(yaw, -TURN_MAX, TURN_MAX), height: whole_degree(pitch, LOW, HIGH), ms: delay_ms }
+}
+
+priv fn range_asks(cfg: Config, calls: Vec<Call>, delay: f32) -> Vec<Ask> needs { Libm } {
+    let provider: Provider = match cfg.provider { "gemini" => .Gemini, "systemone" => .SystemOne, _ => .OpenAi }
+    let sim = range_sim()
+    let renderer = Renderer.new(sim.map)
+    let canvas = Canvas.new(1024, 576)
+    let out: Vec<Ask> = []
+    for c in calls {
+        let pictures: Vec<str> = []
+        let now = c.clone()
+        if cfg.input != "text" {
+            stand_up(mut sim, now)
+            for t in 1..SETTLE + 1 {
+                for r in mut now.runners { r.advance(sim.dt) }
+                if t != SETTLE - 12 && t != SETTLE { continue }
+                place(mut sim, now)
+                renderer.draw(sim, 0, mut canvas, .None, "")
+                pictures.push(picture_url(canvas.jpeg(85)))
+            }
+        } else { now = at_look(c) }
+        out.push(Ask {
+            agent: 0, endpoint: cfg.endpoint.clone(), kh_item: if cfg.kh_given { .Some(cfg.kh_item.clone()) } else { .None }, purpose: "fpsbench practice range", timeout_secs: 900,
+            body: range_body(provider, cfg.model, range_text(now, delay, cfg.input != "picture"), std.text.ascii_lower_str(TARGETS[c.target].name), pictures)
+        })
+    }
+    out
+}
+
+priv fn load_clicks(dir: str, count: u64) -> Vec<Option<Click>> needs { std.sys.Fs } {
+    let out: Vec<Option<Click>> = [Option<Click>.None for _ in 0..count]
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "clicks.jsonl")) ?? ""
+    for line in raw.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { _ => continue }
+        let id = whole_at(v, "id") ?? count
+        if id >= count || text_at(v, "error") != .Some("") { continue }
+        out[id] = .Some(Click { turn: number_at(v, "turn") ?? 0.0, height: number_at(v, "height") ?? 0.0, ms: (number_at(v, "ms") ?? 0.0).to_f64(), tokens: whole_at(v, "tokens") ?? 0 })
+    }
+    out
+}
+
+priv fn range_replay(player: str, seed: u64) -> Replay {
+    let sim = range_sim()
+    Replay.new(sim, [player.clone(), "target", "target", "target"], RANGE_RATE / 2, seed, true)
+}
+
+pub fn run_range(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let calls = make_calls(cfg.seed, cfg.calls)
+    std.sys.Stdio.write_out("Practice range: ${calls.len()} calls from seed ${cfg.seed}\n\n${left("PLAYER", 38)}  HITS  ${std.text.join([right(d.name(), 9) for d in DRILLS], "")}   AIM ONLY   OFF BY   ANSWER MS\n")?
+    let rows: Vec<str> = []
+    let robots: Vec<(str, f64, bool)> = [("perfect aim, no delay", 0.0, true), ("250 ms, aims ahead", 250.0, true), ("250 ms, aims at where it was", 250.0, false)]
+    for (name, ms, leads) in robots {
+        let clicks: Vec<Click> = [robot(c, ms, leads) for c in calls]
+        let replay = range_replay(name, cfg.seed)
+        let (shots, _) = play_calls(calls, clicks, mut replay)
+        rows.push(report_range(name, "", calls, clicks, shots)?)
+    }
+    if cfg.model_given {
+        let old: Vec<Option<Click>> = if cfg.resume { load_clicks(cfg.out_dir, calls.len()) } else { [Option<Click>.None for _ in calls] }
+        let order: Vec<u64> = [i for i in 0..calls.len() if old[i].is_none()]
+        if !order.is_empty() {
+            // The first answer wakes the model up, and the second one shows how long it takes.
+            let warm = range_asks(cfg, [calls[0].clone()], 0.3)
+            let _ = ask_click(warm[0])
+            let delay = (ask_click(warm[0]).ms / 1000.0).to_f32()
+            let rng = Rng.new(cfg.seed)
+            for i in 1..order.len() { order.swap(i, rng.below(i + 1)) }
+            let asks = range_asks(cfg, calls, delay)
+            let fresh = std.tasks.for_n_bounded(order.len(), cfg.parallel) { i => ask_click(asks[order[i]]) }
+            for i in 0..order.len() { old[order[i]] = .Some(fresh[i].clone()) }
+        }
+        let clicks: Vec<Click> = [c.clone() ?? Click {} for c in old]
+        let log: Vec<str> = []
+        for i in 0..clicks.len() {
+            let c: view Click = clicks[i]
+            log.push("{\"id\":$i,\"turn\":${num(c.turn)},\"height\":${num(c.height)},\"ms\":${num64(c.ms)},\"tokens\":${c.tokens},\"error\":${quoted(c.error)}}")
+        }
+        save(std.path.join(cfg.out_dir, "clicks.jsonl"), "${std.text.join(log, "\n")}\n")?
+        let replay = range_replay(cfg.model, cfg.seed)
+        let (shots, end) = play_calls(calls, clicks, mut replay)
+        replay.write(end, std.path.join(cfg.out_dir, "replay.json"))?
+        rows.push(report_range(cfg.model, cfg.input, calls, clicks, shots)?)
+        for c in clicks {
+            if !c.error.is_empty() {
+                std.sys.Stdio.write_out("First failure: ${c.error}\n")?
+                break
+            }
+        }
+    }
+    save(std.path.join(cfg.out_dir, "result.json"), "{\"version\":1,\"seed\":${cfg.seed},\"calls\":${calls.len()},\"players\":[\n${std.text.join(rows, ",\n")}\n]}\n")?
+}
+
+priv fn percent(part: u64, all: u64) -> f32 { if all == 0 { 0.0 } else { part.to_f32() / all.to_f32() * 100.0 } }
+
+priv fn report_range(name: str, input: str, calls: Vec<Call>, clicks: Vec<Click>, shots: Vec<Shot>) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let drills: Vec<str> = []
+    let cells: Vec<str> = []
+    let (hits, at_once, wrong, failed, tokens) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let off: Vec<f64> = []
+    let times: Vec<f64> = []
+    for i in 0..shots.len() {
+        if shots[i].right { hits += 1 }
+        if shots[i].right_at_once { at_once += 1 }
+        if shots[i].hit.is_some() && !shots[i].right { wrong += 1 }
+        tokens += clicks[i].tokens
+        if clicks[i].error.is_empty() {
+            off.push(shots[i].off_deg.to_f64())
+            times.push(clicks[i].ms)
+        } else { failed += 1 }
+    }
+    for d in DRILLS {
+        let all: u64 = 0
+        let good: u64 = 0
+        for i in 0..shots.len() {
+            if calls[i].drill == d {
+                all += 1
+                if shots[i].right { good += 1 }
+            }
+        }
+        cells.push(right("${fixed(percent(good, all), 0)}%", 9))
+        drills.push("\"${d.name()}\":${num(percent(good, all))}")
+    }
+    off.sort()
+    times.sort()
+    let n = shots.len()
+    let label = if input.is_empty() { name.clone() } else { "$name ($input)" }
+    std.sys.Stdio.write_out("${left(label, 38)} ${right("${fixed(percent(hits, n), 0)}%", 5)}  ${std.text.join(cells, "")} ${right("${fixed(percent(at_once, n), 0)}%", 10)} ${right(fixed64(at_share(off, 0.5), 1), 8)} ${right(fixed64(at_share(times, 0.5), 0), 11)}${if failed > 0 { "   $failed failed" } else { "" }}\n")?
+    "{\"name\":${quoted(name)},\"input\":\"$input\",\"hits\":${num(percent(hits, n))},${std.text.join(drills, ",")},\"aim_only\":${num(percent(at_once, n))},\"wrong_target\":$wrong,\"off_deg\":${num64(at_share(off, 0.5))},\"p50_ms\":${num64(at_share(times, 0.5))},\"p95_ms\":${num64(at_share(times, 0.95))},\"tokens\":$tokens,\"failed\":$failed}"
+}

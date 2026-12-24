@@ -1,0 +1,124 @@
+namespace fpsbench
+
+@derive(Copy, Eq)
+pub enum AbilityKind { Dash, Flash, Smoke, Heal, Recon }
+
+pub fn AbilityKind.name(k: AbilityKind) -> str {
+    match k { .Dash => "DASH", .Flash => "FLASH", .Smoke => "SMOKE", .Heal => "HEAL", .Recon => "RECON" }
+}
+
+pub fn AbilityKind.cooldown(k: AbilityKind) -> f32 {
+    match k { .Dash => 8.0, .Flash => 10.0, .Smoke => 11.0, .Heal => 12.0, .Recon => 12.0 }
+}
+
+pub fn AbilityKind.color(k: AbilityKind) -> [u8; 3] {
+    match k {
+        .Dash => [56, 212, 240], .Flash => [252, 210, 64], .Smoke => [176, 112, 245],
+        .Heal => [54, 218, 128], .Recon => [72, 168, 255],
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SilhouetteKind { Crest, Pauldrons, Antenna, Hood, Halo }
+
+@derive(Copy)
+pub struct Archetype {
+    pub primary: [u8; 3]
+    pub accent: [u8; 3]
+    pub visor: [u8; 3]
+    pub silhouette: SilhouetteKind
+    pub abilities: [AbilityKind; 2]
+}
+
+pub const MAX_AGENTS: u64 = 5
+
+const ARCHETYPES: [Archetype; 5] = [
+    Archetype { primary: [32, 204, 232], accent: [236, 248, 255], visor: [255, 245, 130], silhouette: .Crest, abilities: [.Dash, .Smoke] },
+    Archetype { primary: [242, 154, 38], accent: [46, 38, 32], visor: [255, 235, 110], silhouette: .Pauldrons, abilities: [.Flash, .Heal] },
+    Archetype { primary: [64, 132, 245], accent: [215, 228, 245], visor: [110, 248, 255], silhouette: .Antenna, abilities: [.Recon, .Dash] },
+    Archetype { primary: [164, 78, 236], accent: [36, 28, 52], visor: [255, 120, 220], silhouette: .Hood, abilities: [.Smoke, .Flash] },
+    Archetype { primary: [34, 198, 126], accent: [238, 244, 236], visor: [200, 255, 145], silhouette: .Halo, abilities: [.Heal, .Recon] }
+]
+
+pub fn agent_name(id: u64) -> str {
+    match id % MAX_AGENTS { 0 => "VEX", 1 => "SOL", 2 => "ECHO", 3 => "VEIL", _ => "AEGIS" }
+}
+
+pub fn agent_role(id: u64) -> str {
+    match id % MAX_AGENTS { 0 => "DUELIST", 1 => "INITIATOR", 2 => "RECON", 3 => "CONTROLLER", _ => "SENTINEL" }
+}
+
+@derive(Copy)
+pub struct AgentStats {
+    pub kills: u32 = 0
+    pub deaths: u32 = 0
+    pub headshots: u32 = 0
+    pub shots_fired: u32 = 0
+    pub hits: u32 = 0
+    pub damage_dealt: f32 = 0.0
+    pub abilities_used: u32 = 0
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+    pub avg_latency_ms: u64 = 0
+}
+
+pub struct AgentState {
+    pub id: u64
+    pub look: Archetype
+    pub model_label: str = "Tactical Bot"
+    pub model_id: str = "bot"
+    pub pos: Vec3
+    pub vel: Vec3 = ZERO
+    pub yaw: f32
+    pub pitch: f32 = 0.0
+    pub crouching: bool = false
+    pub walking: bool = false
+    pub grounded: bool = true
+    pub hp: f32 = 100.0
+    pub armor: f32 = 50.0
+    pub alive: bool = true
+    pub respawn_timer: f32 = 0.0
+    pub spawn_shield: f32 = 0.75
+    pub weapon: WeaponState
+    pub ability_cooldowns: [f32; 2] = [0.0, 0.0]
+    pub flash_blind: f32 = 0.0
+    pub heal_regen: f32 = 0.0
+    pub dash_timer: f32 = 0.0
+    pub muzzle_flash: f32 = 0.0
+    pub last_fired: f32 = -10.0
+    pub damage_vignette: f32 = 0.0
+    pub hitmarker: f32 = 0.0
+    pub hitmarker_headshot: bool = false
+    pub headshot_banner: f32 = 0.0
+    pub death_flash: f32 = 0.0
+    pub last_killer: Option<u64> = .None
+    pub last_killer_headshot: bool = false
+    pub stats: AgentStats = AgentStats {}
+}
+
+pub fn AgentState.new(id: u64, pos: Vec3, yaw: f32) -> AgentState {
+    AgentState { id, look: ARCHETYPES[id % MAX_AGENTS], pos, yaw, weapon: WeaponState.new(.Vandal) }
+}
+
+pub fn AgentState.eye(a: AgentState) -> Vec3 {
+    let h: f32 = if a.crouching { 1.14 } else { 1.60 }
+    vec3(a.pos.x, a.pos.y + h, a.pos.z)
+}
+
+pub fn AgentState.head(a: AgentState) -> Vec3 {
+    let h: f32 = if a.crouching { 1.18 } else { 1.64 }
+    vec3(a.pos.x, a.pos.y + h, a.pos.z)
+}
+
+const HEAD_RADIUS: f32 = 0.22
+
+/// The low and high corners of the body box.
+pub fn AgentState.body(a: AgentState) -> (Vec3, Vec3) {
+    let top: f32 = if a.crouching { 1.00 } else { 1.44 }
+    let r: f32 = 0.34
+    (vec3(a.pos.x - r, a.pos.y, a.pos.z - r), vec3(a.pos.x + r, a.pos.y + top, a.pos.z + r))
+}
+
+pub fn AgentState.speed(a: AgentState) -> f32 { (a.vel.x * a.vel.x + a.vel.z * a.vel.z).sqrt() }

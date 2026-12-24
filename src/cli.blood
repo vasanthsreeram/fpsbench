@@ -1,0 +1,238 @@
+namespace fpsbench
+
+@derive(Eq)
+pub enum Mode { Match, Bench, ProbeVision, Exam, Range }
+
+pub struct Config {
+    pub mode: Mode = .Match
+    pub duration: f32 = 300.0
+    pub num_agents: u64 = 5
+    pub tick_rate: u32 = 20
+    pub width: u64 = 512
+    pub height: u64 = 288
+    pub record_fps: u32 = 5
+    pub out_dir: str = "runs/latest"
+    pub seed: u64 = 42
+    pub controller: str = "bot"
+    pub model: str = "nvidia/nemotron-3.5-super-vl:free"
+    pub s2_model: str = "nvidia/nemotron-3.5-super-vl:free"
+    pub s2_models: Vec<str> = []
+    pub s2_interval: f32 = 12.0
+    pub s2_cooldown: f32 = 5.0
+    pub s2_vision: bool = false
+    pub memory_frames: u64 = 6
+    pub abilities: bool = false
+    pub pace: Option<f32> = .None
+    pub kh_item: str = "a6e30252-5309-4f1b-9ee3-b4f3009ec29d"
+    pub endpoint: str = "https://openrouter.ai/api/v1/chat/completions"
+    pub vision_endpoints: Vec<str> = []
+    pub vision_models: Vec<str> = []
+    pub async_vision: bool = false
+    pub vision_interval: u64 = 10
+    pub stream_port: Option<u16> = .None
+    pub no_record: bool = false
+    pub bench_frames: u32 = 200
+    pub probe_steps: u32 = 6
+    pub broadcast: bool = false
+    pub replay: bool = false
+    pub weapon: Option<WeaponKind> = .None
+    pub preset: Preset = .Standard
+    pub questions: u64 = 100
+    /// Shots on the practice range, a quarter of them in each drill.
+    pub calls: u64 = 48
+    pub provider: str = "openai"
+    /// Where the quiz is kept. The output folder when empty.
+    pub quiz_dir: str = ""
+    /// What a model gets to see: text, picture or both.
+    pub input: str = "text"
+    pub parallel: u64 = 4
+    /// Keep the good answers of the last run in the output folder and ask only the others.
+    pub resume: bool = false
+    /// Whether --model and --kh-item were on the command line.
+    pub model_given: bool = false
+    pub kh_given: bool = false
+    pub help: bool = false
+}
+
+pub struct UsageError { pub why: str }
+
+pub const HELP: str = """
+    fpsbench - a repeatable five-player shooter arena for testing AI agents, in Blood
+
+    USAGE:
+      fpsbench [match|range|exam|bench|probe-vision] [OPTIONS]
+
+    OPTIONS:
+      --duration <secs>        Match duration in seconds (default: 300)
+      --agents <2..5>          Number of agents (default: 5)
+      --tick-rate <hz>         Simulation tick rate (default: 20)
+      --width <px>             POV frame width (default: 512)
+      --height <px>            POV frame height (default: 288)
+      --record-fps <hz>        5-POV MJPEG capture rate (default: 5)
+      --out-dir <dir>          Output directory for replays/POVs (default: runs/latest)
+      --seed <u64>             Deterministic match seed (default: 42)
+      --controller <kind>      bot | static-s1 | two-brain | two-brain-http | vision-kh | vision-http | agy | mixed-vision-kh | mixed-vision-http | mixed-agy
+      --model <id>             Vision model identifier
+      --s2-model <id>          System 2 LLM model identifier (default: nvidia/nemotron-3.5-super-vl:free)
+      --s2-models <csv>        Comma-separated S2 models for multi-model arena (agents 0..N)
+      --s2-interval <secs>     Simulated seconds between periodic S2 updates (default: 12)
+      --s2-cooldown <secs>     Minimum simulated seconds between S2 updates (default: 5)
+      --memory-frames <n>      N-frame attention/memory window for System 2 (default: 6)
+      --abilities              Enable agent abilities (disabled by default in Deathmatch)
+      --s2-vision              Attach POV JPEG frame to S2 LLM prompts
+      --pace <mult>            Wall-clock sim speed multiplier (0=unpaced, 1=realtime, 2=2x)
+      --kh-item <id>           Keyholder credential item ID for kh http
+      --endpoint <url>         OpenAI-compatible chat/completions URL
+      --vision-endpoints <csv> One endpoint per agent, in place of --endpoint
+      --vision-models <csv>    One vision model per agent, in place of --model
+      --vision-interval <n>    Ticks between vision model calls (default: 10)
+      --async-vision           Keep playing while a vision model thinks
+      --stream-port <port>     Enable live HTTP 5-POV spectator server on localhost
+      --no-record              Disable disk frame recording
+      --replay                 Write replay.json for the web viewer (runs at 30 Hz, records no frames)
+      --broadcast              Record a 1920x1080 60fps featured+grid broadcast (sim runs at 60Hz)
+      --weapon <name>          Force equal weapon for all agents
+      --preset <mode>          Difficulty preset: standard | accessible (default: standard)
+      --frames <n>             Frames per agent in bench mode (default: 200)
+      --calls <n>              Shots in range mode (default: 48)
+      --questions <n>          Situations in exam mode (default: 100)
+      --quiz <dir>             Where exam mode keeps its quiz, to give every model the same one
+      --provider <kind>        How the model is asked in exam and range mode: openai | gemini | systemone
+      --input <kind>           What the model sees in exam and range mode: text | picture | both (default: text)
+      --resume                 Exam and range mode keep earlier good answers in --out-dir and ask only the rest
+      --parallel <n>           Questions at once in exam and range mode (default: 4)
+      --steps <n>              Closed-loop steps in probe-vision mode (default: 6)
+
+    """
+
+priv fn whole(key: str, text: str, max: u64) -> u64 fails { UsageError } {
+    let n = std.num.parse_u64(text) catch { _ => fail UsageError { why: "invalid $key" } }
+    if n > max { fail UsageError { why: "invalid $key" } }
+    n
+}
+
+priv fn number(key: str, text: str) -> f32 fails { UsageError } {
+    (std.num.parse_f64(text) catch { _ => fail UsageError { why: "invalid $key" } }).to_f32()
+}
+
+priv fn list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") { if !part.trim().is_empty() { out.push(part.trim().clone()) } }
+    out
+}
+
+pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
+    let c = Config {}
+    let i: u64 = 0
+    if args.len() > 0 {
+        match args[0] {
+            "match" => i = 1,
+            "bench" => {
+                c.mode = .Bench
+                i = 1
+            },
+            "probe-vision" => {
+                c.mode = .ProbeVision
+                i = 1
+            },
+            "exam" => {
+                c.mode = .Exam
+                i = 1
+            },
+            "range" => {
+                c.mode = .Range
+                i = 1
+            },
+            _ => {},
+        }
+    }
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        let flag = true
+        match key {
+            "-h" | "--help" => {
+                c.help = true
+                return c
+            },
+            "--abilities" => c.abilities = true,
+            "--s2-vision" => c.s2_vision = true,
+            "--async-vision" => c.async_vision = true,
+            "--broadcast" => c.broadcast = true,
+            "--replay" => c.replay = true,
+            "--resume" => c.resume = true,
+            "--no-record" => c.no_record = true,
+            _ => flag = false,
+        }
+        if flag { continue }
+        let known: Vec<str> = ["--duration", "--agents", "--tick-rate", "--width", "--height", "--record-fps", "--out-dir", "--seed", "--controller", "--model", "--s2-model", "--s2-models", "--s2-interval", "--s2-cooldown", "--memory-frames", "--pace", "--kh-item", "--endpoint", "--vision-endpoints", "--vision-models", "--vision-interval", "--stream-port", "--weapon", "--preset", "--frames", "--steps", "--questions", "--calls", "--quiz", "--provider", "--input", "--parallel"]
+        if !known.contains(key) { fail UsageError { why: "unknown argument: $key" } }
+        if i >= args.len() { fail UsageError { why: "missing value for $key" } }
+        let v = args[i].clone()
+        i += 1
+        match key {
+            "--duration" => c.duration = number(key, v)?,
+            "--agents" => c.num_agents = whole(key, v, std.u64.MAX)?,
+            "--tick-rate" => c.tick_rate = whole(key, v, 4294967295)?.to_u32(),
+            "--width" => c.width = whole(key, v, 65535)?,
+            "--height" => c.height = whole(key, v, 65535)?,
+            "--record-fps" => c.record_fps = whole(key, v, 4294967295)?.to_u32(),
+            "--out-dir" => c.out_dir = v,
+            "--seed" => c.seed = whole(key, v, std.u64.MAX)?,
+            "--controller" => c.controller = v,
+            "--model" => {
+                c.model = v
+                c.model_given = true
+            },
+            "--s2-model" => c.s2_model = v,
+            "--s2-models" => c.s2_models = list(v),
+            "--s2-interval" => c.s2_interval = number(key, v)?,
+            "--s2-cooldown" => c.s2_cooldown = number(key, v)?,
+            "--memory-frames" => c.memory_frames = whole(key, v, std.u64.MAX)?,
+            "--pace" => c.pace = .Some(number(key, v)?),
+            "--kh-item" => {
+                c.kh_item = v
+                c.kh_given = true
+            },
+            "--questions" => c.questions = std.num.clamp(whole(key, v, 2000)?, 1, 2000),
+            "--calls" => c.calls = std.num.clamp(whole(key, v, 400)?, 4, 400),
+            "--quiz" => c.quiz_dir = v,
+            "--parallel" => c.parallel = std.num.clamp(whole(key, v, 64)?, 1, 64),
+            "--provider" => {
+                if !(v is "openai" | "gemini" | "systemone") { fail UsageError { why: "invalid --provider: $v" } }
+                c.provider = v
+            },
+            "--input" => {
+                if !(v is "text" | "picture" | "both") { fail UsageError { why: "invalid --input: $v" } }
+                c.input = v
+            },
+            "--endpoint" => c.endpoint = v,
+            "--vision-endpoints" => c.vision_endpoints = list(v),
+            "--vision-models" => c.vision_models = list(v),
+            "--vision-interval" => c.vision_interval = whole(key, v, std.u64.MAX)?,
+            "--stream-port" => c.stream_port = .Some(whole(key, v, 65535)?.to_u16()),
+            "--weapon" => {
+                let kind = WeaponKind.parse(v)
+                if kind.is_none() { fail UsageError { why: "unknown --weapon: $v" } }
+                c.weapon = kind
+            },
+            "--preset" => match std.text.ascii_lower_str(v) {
+                "accessible" | "easy" => c.preset = .Accessible,
+                "standard" | "normal" => c.preset = .Standard,
+                _ => fail UsageError { why: "invalid --preset: $v" },
+            },
+            "--frames" => c.bench_frames = whole(key, v, 4294967295)?.to_u32(),
+            _ => c.probe_steps = whole(key, v, 4294967295)?.to_u32(),
+        }
+    }
+    if c.broadcast {
+        c.tick_rate = 60
+        c.record_fps = 0
+    }
+    if c.replay {
+        c.tick_rate = 30
+        c.record_fps = 0
+        c.no_record = true
+    }
+    c
+}

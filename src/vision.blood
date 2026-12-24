@@ -1,0 +1,334 @@
+namespace fpsbench
+
+/// What an agent remembers between questions to its model.
+pub struct Memory {
+    priv last_pos: Option<Vec3> = .None
+    priv stuck_ticks: u32 = 0
+    priv last_hp: f32 = 0.0
+    priv damage_taken: f32 = 0.0
+    priv damage_taken_at: f32 = 0.0
+    priv dealt_total: f32 = 0.0
+    priv damage_dealt: f32 = 0.0
+    priv seen: Option<Sighting> = .None
+    priv kills: u32 = 0
+    priv deaths: u32 = 0
+    priv last_kill: Option<f32> = .None
+    priv last_death: Option<f32> = .None
+    priv plan_label: str = ""
+    priv plan_since: f32 = 0.0
+    priv recent: Vec<str> = []
+}
+
+pub fn Memory.update(mut m: Memory, sim: Simulation, id: u64) {
+    let me: view AgentState = sim.agents[id]
+    if me.stats.kills > m.kills {
+        m.last_kill = .Some(sim.time)
+        m.seen = .None
+    }
+    if me.stats.deaths > m.deaths { m.last_death = .Some(sim.time) }
+    m.kills = me.stats.kills
+    m.deaths = me.stats.deaths
+    if !me.alive {
+        m.stuck_ticks = 0
+        m.last_pos = .None
+        m.last_hp = 100.0
+        m.damage_taken = 0.0
+        return
+    }
+    if m.last_pos is .Some(p) {
+        let dx = me.pos.x - p.x
+        let dz = me.pos.z - p.z
+        if dx * dx + dz * dz < 0.004 { m.stuck_ticks += 1 } else { m.stuck_ticks = 0 }
+    }
+    m.last_pos = .Some(me.pos)
+    if m.last_hp > 0.0 && me.hp < m.last_hp {
+        m.damage_taken = m.last_hp - me.hp
+        m.damage_taken_at = sim.time
+    } else if sim.time - m.damage_taken_at > 2.5 { m.damage_taken = 0.0 }
+    m.last_hp = me.hp
+    if me.stats.damage_dealt > m.dealt_total {
+        m.damage_dealt = me.stats.damage_dealt - m.dealt_total
+        m.dealt_total = me.stats.damage_dealt
+    } else { m.damage_dealt *= 0.85 }
+    if sim.nearest_visible(id) is .Some(t) { m.seen = .Some(Sighting { pos: sim.agents[t].pos, time: sim.time }) }
+}
+
+priv fn Memory.note(mut m: Memory, text: str, keep: u64) {
+    m.recent.push(text.clone())
+    if m.recent.len() > keep { m.recent = m.recent.slice(m.recent.len() - keep, m.recent.len()) }
+}
+
+priv fn Memory.note_action(mut m: Memory, tick: u64, a: AgentAction) {
+    let way = if a.move_forward > 0.5 && a.move_right.abs() < 0.3 { "fwd" } else if a.move_forward < -0.5 { "back" } else if a.move_right < -0.3 { "left" } else if a.move_right > 0.3 { "right" } else { "stop" }
+    m.note("t$tick:$way,yaw=${signed(a.yaw_delta)},fire=${if a.shoot { 1 } else { 0u8 }}", 4)
+}
+
+priv fn Memory.note_plan(mut m: Memory, time: f32, p: Plan) {
+    let label = p.label()
+    if label != m.plan_label {
+        m.plan_since = time
+        m.plan_label = label.clone()
+    }
+    m.note("t${fixed(time, 1)}s:$label", 6)
+}
+
+/// A whole number that always has its sign.
+pub fn signed(x: f32) -> str {
+    let s = fixed(x, 0)
+    if s.starts_with("-") { s } else { "+$s" }
+}
+
+/// Degrees to turn towards a point on the map.
+priv fn bearing(me: AgentState, at: Vec3) -> f32 needs { Libm } {
+    let to = at.sub(me.pos)
+    to_degrees(wrap_angle(Libm.atan2(to.x, to.z) - me.yaw))
+}
+
+priv fn ago(now: f32, t: Option<f32>) -> str { if t is .Some(at) { "${fixed(now - at, 1)}s" } else { "never" } }
+
+priv fn Memory.line(m: Memory, sim: Simulation, id: u64) -> str needs { Libm } {
+    let me: view AgentState = sim.agents[id]
+    let seen = "last_seen=none"
+    let unseen = true
+    if m.seen is .Some(p) {
+        unseen = sim.time - p.time > 1.0
+        if sim.time - p.time <= 10.0 {
+            seen = "last_seen_bearing_deg=${signed(bearing(me, p.pos))} last_seen_dist=${fixed(me.pos.dist_xz(p.pos), 1)}m last_seen_ago=${fixed(sim.time - p.time, 1)}s"
+        }
+    }
+    let plan = if m.plan_label.is_empty() { "none" } else { m.plan_label.clone() }
+    "MEMORY: $seen kills=${m.kills} deaths=${m.deaths} last_kill_ago=${ago(sim.time, m.last_kill)} last_death_ago=${ago(sim.time, m.last_death)} hit_by_unseen=${m.damage_taken > 0.0 && unseen} current_intent=$plan intent_held=${fixed(sim.time - m.plan_since, 1)}s stuck_for=${fixed(m.stuck_ticks.to_f32() * sim.dt, 1)}s"
+}
+
+/// What the display and the walls around an agent say, in words, for a model that reads pictures badly.
+pub fn accessible_prompt(sim: Simulation, id: u64, m: Memory) -> str needs { Libm } {
+    let me: view AgentState = sim.agents[id]
+    let fwd = forward_xz_from_yaw(me.yaw)
+    let side = vec3(fwd.z, 0.0, -fwd.x).scale(1.2)
+    let ahead = me.pos.add(fwd.scale(1.4))
+    let left = me.pos.sub(side)
+    let right = me.pos.add(side)
+    let y = me.pos.y
+
+    let enemy = "enemy_visible=false"
+    if sim.nearest_visible(id) is .Some(t) {
+        let (_, pitch) = aim_error(me, sim.agents[t].head())
+        enemy = "enemy_visible=true bearing_deg=${signed(bearing(me, sim.agents[t].pos))} pitch_deg=${signed(pitch)} dist=${fixed(me.pos.dist(sim.agents[t].pos), 1)}m"
+    } else if minimap_enemy(sim, id) is .Some(p) {
+        enemy = "enemy_visible=false minimap_bearing_deg=${signed(bearing(me, p))} dist=${fixed(me.pos.dist(p), 1)}m"
+    }
+
+    let to = nearest_waypoint(sim.map, me.pos)
+    if me.pos.dist_xz(sim.map.waypoints[to].pos) < 3.0 {
+        let here = to
+        let best = std.f32.INFINITY
+        for o in sim.agents {
+            if o.id == id || !o.alive { continue }
+            for n in sim.map.waypoints[here].neighbors {
+                let d = sim.map.waypoints[n].pos.dist_xz(o.pos)
+                if d < best {
+                    best = d
+                    to = n
+                }
+            }
+        }
+    }
+    let walls = "wall_ahead=${sim.map.collides(ahead.x, ahead.z, y, 0.45)} wall_left=${sim.map.collides(left.x, left.z, y, 0.45)} wall_right=${sim.map.collides(right.x, right.z, y, 0.45)}"
+    let state = "zone=${zone_at(me.pos.x, me.pos.z).id()} hp=${fixed(me.hp, 0)} ammo=${me.weapon.ammo} reloading=${me.weapon.is_reloading()}"
+    let past = if m.recent.is_empty() { "none" } else { std.text.join(m.recent, ",") }
+    "$ACCESSIBLE_VISION_PROMPT\nHUD: $state $walls stuck=${m.stuck_ticks >= 12} nav_bearing_deg=${signed(bearing(me, sim.map.waypoints[to].pos))} dmg_taken=${fixed(m.damage_taken, 0)} dmg_dealt=${fixed(m.damage_dealt, 0)} $enemy\n${m.line(sim, id)}\nHISTORY: $past"
+}
+
+/// How to reach a vision model.
+@derive(Eq)
+pub enum VisionRoute { Http, Keyholder(str), Agy }
+
+/// A model that plays from pictures.
+pub struct Vision {
+    priv id: u64
+    priv route: VisionRoute
+    priv endpoint: str
+    pub model: str
+    priv interval: u64
+    priv context_frames: u64
+    priv accessible: bool
+    priv background: bool
+    priv work_dir: str
+    priv trace: str
+    priv frames: Vec<str> = []
+    priv memory: Memory = Memory {}
+    priv steering: Steering = Steering {}
+    priv asked_at: Option<u64> = .None
+    pub waiting: bool = false
+    priv action: AgentAction = AgentAction {}
+    priv yaw_left: f32 = 0.0
+    priv pitch_left: f32 = 0.0
+    pub calls: u64 = 0
+    pub read_ok: u64 = 0
+    pub total_ms: u64 = 0
+}
+
+/// How one question went.
+pub struct VisionRecord {
+    pub tick: u64
+    pub latency_ms: u64
+    pub action: Result<AgentAction, str>
+    pub excerpt: str
+    pub plan: Option<Plan>
+}
+
+pub fn Vision.new(cfg: Config, id: u64, route: VisionRoute) -> Vision {
+    Vision {
+        id, route: route.clone(), endpoint: cfg.vision_endpoints.get_cloned(id) ?? cfg.endpoint.clone(),
+        model: if route is .Agy { cfg.model.clone() } else { cfg.vision_models.get_cloned(id) ?? cfg.model.clone() },
+        interval: std.num.max(cfg.vision_interval, 1), context_frames: std.num.max(cfg.memory_frames, 1),
+        accessible: cfg.preset == .Accessible, background: cfg.async_vision && !(route is .Agy),
+        work_dir: std.path.join(cfg.out_dir, "tmp"), trace: std.path.join(cfg.out_dir, "vision_trace.jsonl")
+    }
+}
+
+pub fn Vision.label(v: Vision) -> str {
+    match v.route { .Http => "http-vision:${v.model}", .Keyholder(_) => "kh-vision:${v.model}", .Agy => "agy-gemini:${v.model}" }
+}
+
+pub fn Vision.average_ms(v: Vision) -> u64 { if v.calls == 0 { 0 } else { v.total_ms / v.calls } }
+
+priv fn Vision.question(mut v: Vision, jpeg: [u8], prompt: str) -> Ask {
+    v.frames.push(picture_url(jpeg))
+    if v.frames.len() > v.context_frames { v.frames = v.frames.slice(v.frames.len() - v.context_frames, v.frames.len()) }
+    Ask {
+        agent: v.id, endpoint: v.endpoint.clone(), kh_item: if v.route is .Keyholder(item) { .Some(item.clone()) } else { .None },
+        purpose: "fpsbench vision-only agent step", timeout_secs: 25, body: chat_body(v.model, "", prompt, v.frames, "0.1", 256)
+    }
+}
+
+priv fn Vision.read(v: Vision, tick: u64, a: Answer) -> VisionRecord {
+    let raw = match a.reply { .Ok(raw) => raw.clone(), .Err(e) => return VisionRecord { tick, latency_ms: a.latency_ms, action: .Err(e.clone()), excerpt: "", plan: .None } }
+    let agy = v.route is .Agy
+    let text = raw.clone()
+    if agy {
+        let parsed = std.json.Value.parse(raw) ?? std.json.Value.from_u64(0)
+        text = text_at(parsed, "result") ?? (text_at(parsed, "response") ?? raw.clone())
+    } else {
+        match read_reply(raw) {
+            .Ok(t) => text = t.clone(),
+            .Err(e) => return VisionRecord { tick, latency_ms: a.latency_ms, action: .Err(e.clone()), excerpt: cut(raw, 240), plan: .None },
+        }
+    }
+    let action = match move read_action(text) { .Ok(act) => Result<AgentAction, str>.Ok(act), .Err(e) => Result<AgentAction, str>.Err("action parse error: $e") }
+    let plan = if agy || !action.is_ok() { Option<Plan>.None } else { Plan.parse(text) }
+    VisionRecord { tick, latency_ms: a.latency_ms, action, excerpt: cut(text, 240), plan }
+}
+
+priv fn Vision.log(v: Vision, r: VisionRecord) needs { std.sys.Fs } {
+    let (ok, act, error) = match r.action { .Ok(a) => (true, json_action(a), "null"), .Err(e) => (false, json_action(AgentAction {}), quoted(e)) }
+    let plan = if r.plan is .Some(p) { ",\"intent\":${p.json()}" } else { "" }
+    let line = "{\"tick\":${r.tick},\"agent_id\":${v.id},\"backend\":${quoted(v.label())},\"model\":${quoted(v.model)},\"latency_ms\":${r.latency_ms},\"parsed_ok\":$ok,\"action\":$act,\"raw_excerpt\":${quoted(r.excerpt)},\"error\":$error$plan}\n"
+    // The match goes on without its trace.
+    let _ = try append(v.trace, line)
+}
+
+/// Asks now and waits for the answer.
+pub fn Vision.ask_now(mut v: Vision, tick: u64, jpeg: [u8], prompt: str) -> VisionRecord needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let answer = if v.route is .Agy { v.ask_agy(tick, jpeg, prompt) } else { v.question(jpeg, prompt).send() }
+    let r = v.read(tick, answer)
+    v.count(r)
+    v.log(r)
+    r
+}
+
+priv fn Vision.count(mut v: Vision, r: VisionRecord) {
+    v.calls += 1
+    v.total_ms += r.latency_ms
+    if r.action.is_ok() { v.read_ok += 1 }
+}
+
+/// Runs the Antigravity program, which reads the picture from a file.
+priv fn Vision.ask_agy(v: Vision, tick: u64, jpeg: [u8], prompt: str) -> Answer needs { std.sys.Process, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    let path = std.path.join(v.work_dir, "agy_pov_${v.id}_t$tick.jpg")
+    let reply: Result<str, str> = try {
+        std.sys.Fs.make_dir_all(v.work_dir)?
+        save(path, jpeg)?
+        let cmd = std.sys.command("agy")
+        cmd.args = ["--print", "--disable-slash-commands", "--output-format", "json", "--print-timeout", "25s"]
+        if !v.model.is_empty() {
+            cmd.args.push("--model")
+            cmd.args.push(v.model.clone())
+        }
+        cmd.args.push("Read the POV screenshot at $path using your file/image reader. $prompt")
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code(code) && code == 0 { .Ok(out.stdout.clone()) } else { .Err("agy ${exit_text(out.status)}: ${out.stderr}") }
+    } catch { e => .Err("agy invoke failed: $e") }
+    let _ = try std.sys.Fs.remove(path)
+    Answer { agent: v.id, reply, latency_ms: (std.perf.now_ns() - started) / 1000000 }
+}
+
+/// Takes over what a model decided. After a bad reply the agent looks around instead of standing still.
+priv fn Vision.adopt(mut v: Vision, sim: Simulation, r: VisionRecord) {
+    if r.plan is .Some(p) {
+        v.memory.note_plan(sim.time, p)
+        v.steering.set(p)
+        return
+    }
+    match r.action {
+        .Ok(a) => {
+            v.memory.note_action(sim.tick, a)
+            v.yaw_left = a.yaw_delta
+            v.pitch_left = a.pitch_delta
+            v.action = a.clone()
+        },
+        .Err(_) => {
+            if v.route is .Agy { return }
+            v.yaw_left = 18.0
+            v.pitch_left = 0.0
+            v.action = AgentAction { move_forward: 0.7 }
+        },
+    }
+}
+
+/// An answer from a worker.
+pub fn Vision.receive(mut v: Vision, sim: Simulation, a: Answer) needs { std.sys.Fs } {
+    let r = v.read(v.asked_at ?? sim.tick, a)
+    v.waiting = false
+    v.count(r)
+    v.log(r)
+    v.adopt(sim, r)
+}
+
+pub fn Vision.decide(mut v: Vision, sim: Simulation, jpeg: [u8], asks: std.sync.Channel<Ask>) -> AgentAction needs { Libm, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    v.memory.update(sim, v.id)
+    if !sim.agents[v.id].alive { return AgentAction {} }
+    let due = if v.asked_at is .Some(t) { sim.tick - t >= v.interval } else { true }
+    if !v.background && due {
+        let prompt = v.prompt(sim)
+        let r = v.ask_now(sim.tick, jpeg, prompt)
+        v.asked_at = .Some(sim.tick)
+        v.adopt(sim, r)
+    }
+    let act = if v.steering.plan.is_some() { v.steering.step(sim, v.id, v.memory.seen) } else { v.next_step() }
+    // In the background, the next question goes out once the last answer has been carried out.
+    if v.background && !v.waiting && (v.steering.plan.is_some() || v.yaw_left.abs() < 0.01 && v.pitch_left.abs() < 0.01) {
+        let prompt = v.prompt(sim)
+        v.waiting = asks.send(v.question(jpeg, prompt)).is_ok()
+        v.asked_at = .Some(sim.tick)
+    }
+    act
+}
+
+priv fn Vision.prompt(v: Vision, sim: Simulation) -> str needs { Libm } {
+    if !(v.route is .Agy) && (v.accessible || v.background && v.steering.plan.is_some()) { accessible_prompt(sim, v.id, v.memory) } else { VISION_SYSTEM_PROMPT }
+}
+
+/// Spreads a turn over several ticks, and does everything that happens once in the first one.
+priv fn Vision.next_step(mut v: Vision) -> AgentAction {
+    let act = v.action.clone()
+    act.yaw_delta = v.yaw_left.clamp(-18.0, 18.0)
+    act.pitch_delta = v.pitch_left.clamp(-10.0, 10.0)
+    v.yaw_left -= act.yaw_delta
+    v.pitch_left -= act.pitch_delta
+    v.action.cast_ability = .None
+    v.action.switch_weapon = .None
+    v.action.reload = false
+    act
+}

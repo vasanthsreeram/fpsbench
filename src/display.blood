@@ -1,0 +1,219 @@
+namespace fpsbench
+
+pub fn clock_text(sim: Simulation) -> str {
+    let s = sim.remaining().to_u32()
+    "${pad2(s / 60)}:${pad2(s % 60)}"
+}
+
+priv fn pad2(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A whole number in at least three places, filled with spaces.
+priv fn pad3(n: i32) -> str { if n >= 0 && n < 10 { "  $n" } else if n > -10 && n < 100 { " $n" } else { "$n" } }
+
+pub fn hp_color(hp: f32) -> [u8; 3] { if hp > 50.0 { MINT } else if hp > 25.0 { AMBER } else { CORAL } }
+
+/// Everything on top of the scene: minimap, clock, kills, crosshair, health and ammunition.
+priv fn draw_display(mut c: Canvas, sim: Simulation, observer: u64, minimap: [u8], decision: Option<Decision>, model: str) needs { Libm } {
+    let me: view AgentState = sim.agents[observer]
+    let u = c.unit()
+    let w = c.w()
+    let h = c.h()
+    let m = 8 * u
+    draw_minimap(mut c, sim, observer, minimap, m + 2 * u, m + 2 * u, u)
+
+    if decision is .Some(d) {
+        let y = m + MAP_H.to_i32() * u + 10 * u
+        c.card(m, y, MAP_W.to_i32() * u + 4 * u, 44 * u, u, LINE)
+        let _ = c.pill(m + 5 * u, y + 4 * u, std.text.ascii_upper_str(model), u, SKY)
+        let pw = c.pill(m + 5 * u, y + 18 * u, d.intent.label(), u, d.intent.color())
+        if d.target is .Some(t) { c.text(m + 9 * u + pw, y + 20 * u, "> ${agent_name(t)}", u, TEXT) }
+        c.text(m + 6 * u, y + 33 * u, "LAT ${d.latency_label()}", u, MUTED)
+    }
+
+    let clock = clock_text(sim)
+    let clock_w = text_w(clock, 2 * u) + 16 * u
+    let clock_x = (w - clock_w) / 2
+    c.card(clock_x, m, clock_w, 22 * u, u, LINE)
+    c.text(clock_x + 8 * u, m + 4 * u, clock, 2 * u, TEXT)
+    let zone = zone_at(me.pos.x, me.pos.z)
+    let place = "#${sim.rank_of(observer)} ${zone.name()}"
+    let _ = c.pill((w - pill_w(place, u)) / 2, m + 26 * u, place, u, zone.color())
+    draw_kills(mut c, sim, u, m)
+    if me.alive { draw_crosshair(mut c, me, u) } else { draw_death(mut c, me, u) }
+
+    let card_w = 140 * u
+    let y = h - m - 62 * u
+    c.card(m, y, card_w, 62 * u, u, me.look.primary)
+    c.round_rect(m + 7 * u, y + 6 * u, 8 * u, 8 * u, 2 * u, me.look.primary)
+    c.text(m + 19 * u, y + 7 * u, agent_name(observer), u, TEXT)
+    let kd = "K${me.stats.kills} D${me.stats.deaths}"
+    c.text(m + card_w - 7 * u - text_w(kd, u), y + 7 * u, kd, u, MUTED)
+    let bar_x = m + 48 * u
+    let bar_w = card_w - 55 * u
+    c.text(m + 7 * u, y + 20 * u, "HP ${pad3(me.hp.ceil().to_i32())}", u, TEXT)
+    c.bar(bar_x, y + 20 * u, bar_w, 6 * u, me.hp / 100.0, hp_color(me.hp))
+    c.text(m + 7 * u, y + 34 * u, "AR ${pad3(me.armor.ceil().to_i32())}", u, [186, 230, 253])
+    c.bar(bar_x, y + 34 * u, bar_w, 6 * u, me.armor / 50.0, SKY)
+    let tokens = "${me.stats.total_tokens}T"
+    c.text(m + 7 * u, y + 48 * u, "$$${fixed64(me.stats.cost_usd, 4)}", u, MINT)
+    c.text(m + card_w - 7 * u - text_w(tokens, u), y + 48 * u, tokens, u, MUTED)
+
+    if sim.abilities_enabled { draw_abilities(mut c, me, u, m) } else {
+        let moving = if !me.grounded { "AIR" } else if me.crouching { "CROUCH" } else if me.walking { "WALK" } else { "RUN" }
+        let text = "DM GUNPLAY $moving"
+        let _ = c.pill((w - pill_w(text, u)) / 2, h - m - 14 * u, text, u, AMBER)
+    }
+    draw_ammo(mut c, me, u, w - m - card_w, h - m - 50 * u, card_w)
+}
+
+priv fn draw_ammo(mut c: Canvas, me: AgentState, u: i32, x: i32, y: i32, card_w: i32) {
+    let g = me.weapon
+    let spec = g.kind.spec()
+    c.card(x, y, card_w, 50 * u, u, LINE)
+    c.text(x + 7 * u, y + 7 * u, g.kind.name(), u, lighten(spec.accent))
+    if me.crouching { let _ = c.pill(x + card_w - 6 * u - pill_w("CROUCH", u), y + 5 * u, "CROUCH", u, AMBER) }
+    if g.is_reloading() {
+        c.text(x + 7 * u, y + 21 * u, "RELOADING", u, AMBER)
+        c.bar(x + 7 * u, y + 35 * u, card_w - 14 * u, 6 * u, 1.0 - (g.reload_timer / spec.reload_time).clamp(0.0, 1.0), AMBER)
+        return
+    }
+    let ammo = pad2(g.ammo.to_u32())
+    c.text(x + 7 * u, y + 22 * u, ammo, 3 * u, if g.ammo <= std.num.max(spec.mag_size / 4, 1) { CORAL } else { TEXT })
+    c.text(x + 14 * u + text_w(ammo, 3 * u), y + 36 * u, "/ ${g.reserve}", u, MUTED)
+}
+
+priv fn draw_abilities(mut c: Canvas, me: AgentState, u: i32, m: i32) {
+    let bw = 80 * u
+    let bh = 28 * u
+    let y = c.h() - m - bh
+    for slot in 0..2u64 {
+        let x = (c.w() - (2 * bw + 6 * u)) / 2 + slot.to_i32() * (bw + 6 * u)
+        let kind = me.look.abilities[slot]
+        let wait = me.ability_cooldowns[slot]
+        let ready = wait <= 0.01
+        c.card(x, y, bw, bh, u, if ready { kind.color() } else { LINE })
+        c.text(x + 6 * u, y + 6 * u, "[${slot + 1}] ${kind.name()}", u, if ready { TEXT } else { MUTED })
+        c.text(x + 6 * u, y + 16 * u, if ready { "READY" } else { "${fixed(wait.ceil(), 0)}S" }, u, if ready { kind.color() } else { MUTED })
+    }
+}
+
+/// The latest four kills, newest on top.
+priv fn draw_kills(mut c: Canvas, sim: Simulation, u: i32, m: i32) {
+    let n = sim.killfeed.len()
+    for i in 0..std.num.min(n, 4) {
+        let k = sim.killfeed[n - 1 - i]
+        let y = m + i.to_i32() * 19 * u
+        let killer = agent_name(k.killer)
+        let victim = agent_name(k.victim)
+        let gun = k.weapon.short_name()
+        let hs_w: i32 = if k.headshot { pill_w("HS", u) + 4 * u } else { 0 }
+        let row_w = text_w(killer, u) + text_w(gun, u) + text_w(victim, u) + hs_w + 30 * u
+        let x = c.w() - m - row_w
+        c.card(x, y, row_w, 15 * u, u, if k.headshot { AMBER } else { LINE })
+        let tx = x + 7 * u
+        let ty = y + 4 * u
+        c.text(tx, ty, killer, u, lighten(sim.agents[k.killer].look.primary))
+        tx += text_w(killer, u) + 6 * u
+        c.text(tx, ty, gun, u, MUTED)
+        tx += text_w(gun, u) + 6 * u
+        if k.headshot {
+            let _ = c.pill(tx, y + 2 * u, "HS", u, AMBER)
+            tx += hs_w
+        }
+        c.text(tx, ty, victim, u, lighten(sim.agents[k.victim].look.primary))
+    }
+}
+
+priv fn draw_crosshair(mut c: Canvas, me: AgentState, u: i32) {
+    let x = c.w() / 2
+    let y = c.h() / 2
+    let spread = me.weapon.spread_deg(me.speed(), me.crouching, !me.grounded)
+    let gap = ((3.0 + spread * 2.2).clamp(3.0, 18.0) * u.to_f32()).to_i32()
+    let len = 6 * u
+    let t = std.num.max((u + 1) / 2, 1)
+    let arms: [(i32, i32, i32, i32); 4] = [(x - gap - len, y - t / 2, len, t), (x + gap + 1, y - t / 2, len, t), (x - t / 2, y - gap - len, t, len), (x - t / 2, y + gap + 1, t, len)]
+    for a in arms { c.rect(a.0 - 1, a.1 - 1, a.2 + 2, a.3 + 2, [12, 16, 22], 0.85) }
+    for a in arms { c.rect(a.0, a.1, a.2, a.3, [56, 248, 178]) }
+    c.rect(x - t / 2, y - t / 2, t, t, WHITE)
+    if me.hitmarker > 0.0 {
+        let color = if me.hitmarker_headshot { CORAL } else { WHITE }
+        let far = if me.hitmarker_headshot { 10 * u } else { 7 * u }
+        let n = 3 * u
+        c.thick_line(x - far, y - far, x - n, y - n, t + 1, color)
+        c.thick_line(x + far, y - far, x + n, y - n, t + 1, color)
+        c.thick_line(x - far, y + far, x - n, y + n, t + 1, color)
+        c.thick_line(x + far, y + far, x + n, y + n, t + 1, color)
+    }
+    if me.headshot_banner > 0.0 { let _ = c.pill(x - pill_w("HEADSHOT", u) / 2, y + 22 * u, "HEADSHOT", u, AMBER) }
+}
+
+priv fn draw_death(mut c: Canvas, me: AgentState, u: i32) {
+    let killer = if me.last_killer is .Some(k) { agent_name(k) } else { "ENEMY" }
+    let first = "ELIMINATED BY $killer${if me.last_killer_headshot { " HS" } else { "" }}"
+    let second = "RESPAWN IN ${fixed(me.respawn_timer.max(0.0), 1)}S"
+    let bw = std.num.max(text_w(first, u), text_w(second, u)) + 24 * u
+    let x = c.w() / 2 - bw / 2
+    let y = c.h() / 2 - 18 * u
+    c.card(x, y, bw, 36 * u, u, CORAL)
+    c.text(x + 12 * u, y + 8 * u, first, u, [254, 202, 202])
+    c.text(x + 12 * u, y + 21 * u, second, u, TEXT)
+}
+
+priv fn draw_minimap(mut c: Canvas, sim: Simulation, observer: u64, base: [u8], ox: i32, oy: i32, u: i32) needs { Libm } {
+    let mw = MAP_W.to_i32() * u
+    let mh = MAP_H.to_i32() * u
+    let r = 3 * u + 2
+    let bt = border_px(u)
+    for y in 0..mh {
+        for x in 0..mw {
+            if !in_round(x, y, mw, mh, r) { continue }
+            let i = ((y / u).to_u64() * MAP_W + (x / u).to_u64()) * 3
+            c.blend(ox + x, oy + y, [base[i], base[i + 1], base[i + 2]], 0.92)
+        }
+    }
+    c.round_border(ox - bt, oy - bt, mw + 2 * bt, mh + 2 * bt, r + bt, bt, LINE)
+
+    let to = MapScale { ox, oy, mw: mw.to_f32(), mh: mh.to_f32(), width: sim.map.width, depth: sim.map.depth }
+    for s in sim.smokes {
+        let (x, y) = to.at(s.center)
+        c.disc(x, y, (s.radius / sim.map.width * mw.to_f32()).max(2.0).to_i32(), s.color, 0.65)
+    }
+    for p in sim.recons {
+        if p.owner != observer { continue }
+        let (x, y) = to.at(p.center)
+        let reach = (p.max_radius * (p.age / p.duration) / sim.map.width * mw.to_f32()).to_i32()
+        c.ring(x, y, std.num.clamp(reach, 2, 42 * u), [72, 220, 255], (ox, oy), (ox + mw, oy + mh))
+    }
+    for a in sim.agents {
+        if a.id == observer || !a.alive || !sim.is_revealed(observer, a.id) { continue }
+        let (x, y) = to.at(a.pos)
+        c.disc(x, y, 2 * u + 1, WHITE)
+        c.disc(x, y, 2 * u, CORAL)
+    }
+
+    let me: view AgentState = sim.agents[observer]
+    let (x, y) = to.at(me.pos)
+    let t = std.num.max((u + 1) / 2, 1)
+    let reach = 12.0 * u.to_f32()
+    let edges: [f32; 2] = [me.yaw - 0.55, me.yaw + 0.55]
+    for yaw in edges {
+        let f = forward_xz_from_yaw(yaw)
+        c.thick_line(x, y, x + (f.x * reach).to_i32(), y + (f.z * reach).to_i32(), t, [250, 224, 92])
+    }
+    let f = forward_xz_from_yaw(me.yaw)
+    c.thick_line(x, y, x + (f.x * reach * 0.8).to_i32(), y + (f.z * reach * 0.8).to_i32(), t, WHITE)
+    c.disc(x, y, 2 * u + 1, WHITE)
+    c.disc(x, y, 2 * u, me.look.primary)
+    c.text(ox + 14 * u, oy + 24 * u, "A", u, [252, 166, 114])
+    c.text(ox + 51 * u, oy + 24 * u, "B", u, [126, 198, 252])
+    c.text(ox + 88 * u, oy + 24 * u, "C", u, [120, 232, 174])
+    c.text(ox + 50 * u, oy + 54 * u, "M", u, [242, 212, 126])
+    c.text(ox + 75 * u, oy + 46 * u, "G", u, [222, 164, 114])
+}
+
+@derive(Copy)
+priv struct MapScale { ox: i32, oy: i32, mw: f32, mh: f32, width: f32, depth: f32 }
+
+priv fn MapScale.at(s: MapScale, p: Vec3) -> (i32, i32) {
+    (s.ox + (p.x / s.width * (s.mw - 2.0)).to_i32() + 1, s.oy + (p.z / s.depth * (s.mh - 2.0)).to_i32() + 1)
+}

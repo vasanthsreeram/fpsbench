@@ -1,160 +1,88 @@
+// Plays a replay in 3D: reads the frames, moves the operators and the camera, and draws.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { makeMaterials } from './geo.js';
+import { Operator, ViewModel, operatorMaterials } from './operators.js';
+import { buildMap, makeSky, SUN } from './world.js';
+import { Effects } from './effects.js';
 
-const gltfLoader = new GLTFLoader();
-const scultaCache = {};
+const FALLBACK = [[48, 128, 255], [245, 158, 11], [34, 197, 94], [239, 68, 68], [168, 85, 247]];
+const colorOf = (op, i) => op?.color || FALLBACK[i % FALLBACK.length];
 
-function loadScultaModel(url) {
-  if (!scultaCache[url]) {
-    scultaCache[url] = new Promise((resolve, reject) => {
-      gltfLoader.load(url, (gltf) => resolve(gltf.scene), undefined, reject);
+/** The operator's own color, for the page. */
+export const cssColor = (op, i) => `rgb(${colorOf(op, i).join(' ')})`;
+
+const { lerp, clamp } = THREE.MathUtils;
+const settle = (rate, dt) => 1 - Math.exp(-rate * dt);
+
+/** Stretches of frames for which `test` holds, per agent, as [start, end) in seconds. */
+function stretches(replay, test) {
+  const out = replay.operators.map(() => []);
+  replay.frames.forEach((f, i) => {
+    f.agents.forEach((a, k) => {
+      const list = out[k];
+      const last = list[list.length - 1];
+      if (!test(a)) return;
+      if (last && last[1] === i) last[1] = i + 1;
+      else list.push([i, i + 1]);
     });
-  }
-  return scultaCache[url];
+  });
+  return out.map((list) => list.map(([a, b]) => [a / replay.tick_rate, b / replay.tick_rate]));
 }
 
-function attachScultaPart(parent, url, { pos = [0, 0, 0], rot = [0, Math.PI, 0], scale = 1, accentHex = null, accentNames = [] }) {
-  loadScultaModel(url).then((scene) => {
-    const clone = scene.clone(true);
-    clone.position.set(pos[0], pos[1], pos[2]);
-    clone.rotation.set(rot[0], rot[1], rot[2]);
-    clone.scale.setScalar(scale);
-    clone.traverse((child) => {
-      if (child.isMesh) {
-        child.castShadow = true;
-        child.receiveShadow = true;
-        if (accentHex !== null && accentNames.some((n) => (child.name || '').toLowerCase().includes(n) || (child.material?.name || '').toLowerCase().includes(n))) {
-          const mat = child.material.clone();
-          mat.color = new THREE.Color(accentHex);
-          mat.emissive = new THREE.Color(accentHex);
-          mat.emissiveIntensity = 0.55;
-          child.material = mat;
-        }
-      }
-    });
-    parent.add(clone);
-  }).catch(() => {});
-}
-
-export const GOOP_PALETTE = [
-  { hex: 0xe86a33, css: '#e86a33', accent: 0xfff1eb, name: 'CHIPPY' },
-  { hex: 0x6ecdb8, css: '#6ecdb8', accent: 0xecfdf5, name: 'MINT' },
-  { hex: 0x3b6cf5, css: '#3b6cf5', accent: 0xeff6ff, name: 'COBALT' },
-  { hex: 0x94a3b8, css: '#64748b', accent: 0xf8fafc, name: 'PEARL' },
-  { hex: 0xf59e0b, css: '#f59e0b', accent: 0xfffbeb, name: 'AMBER' }
-];
-
-function createCeramicGridTexture() {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#f6f4ee';
-  ctx.fillRect(0, 0, 256, 256);
-
-  ctx.strokeStyle = '#e5e2d8';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(1, 1, 254, 254);
-
-  ctx.strokeStyle = '#ece9e0';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(128, 0);
-  ctx.lineTo(128, 256);
-  ctx.moveTo(0, 128);
-  ctx.lineTo(256, 128);
-  ctx.stroke();
-
-  ctx.strokeStyle = '#cbc6b8';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(122, 128);
-  ctx.lineTo(134, 128);
-  ctx.moveTo(128, 122);
-  ctx.lineTo(128, 134);
-  ctx.stroke();
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(26, 26);
-  return tex;
-}
+const within = (list, t) => list.find(([a, b]) => t >= a && t < b);
 
 export function createArenaEngine(canvas, container, callbacks) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  const query = new URLSearchParams(location.search);
+  const forced = query.has('q') ? clamp(Number(query.get('q')) || 0, 0, 2) : null;
+  const small = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency || 8) <= 4;
+  let quality = forced ?? (small ? 1 : 2);
+
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: quality === 0, powerPreference: 'high-performance' });
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.06;
+  renderer.toneMappingExposure = 0.95;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xf2f0ea);
-  scene.fog = new THREE.FogExp2(0xf2f0ea, 0.0028);
+  scene.fog = new THREE.FogExp2('#b9b3ad', 0.0048);
+  const sky = makeSky();
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const skyScene = new THREE.Scene();
+  skyScene.add(sky);
+  scene.environment = pmrem.fromScene(skyScene, 0, 1, 1000).texture;
+  scene.environmentIntensity = 0.42;
+  scene.add(sky);
+  pmrem.dispose();
 
-  const camera = new THREE.PerspectiveCamera(65, 16 / 9, 0.05, 260);
+  const camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.02, 900);
   scene.add(camera);
   const orbit = new OrbitControls(camera, canvas);
   orbit.enableDamping = true;
   orbit.dampingFactor = 0.08;
-  orbit.maxPolarAngle = Math.PI * 0.48;
+  orbit.maxPolarAngle = Math.PI * 0.49;
+  orbit.minDistance = 2;
+  orbit.maxDistance = 95;
   orbit.enabled = false;
 
-  const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d4c8, 1.25);
-  scene.add(hemi);
-
-  const sun = new THREE.DirectionalLight(0xfffaf0, 1.55);
-  sun.position.set(32, 54, 24);
+  scene.add(new THREE.HemisphereLight('#e4e6ea', '#7a6a5a', 1.1));
+  const sun = new THREE.DirectionalLight('#ffdfb3', 3.1);
   sun.castShadow = true;
-  sun.shadow.mapSize.width = 2048;
-  sun.shadow.mapSize.height = 2048;
-  sun.shadow.camera.near = 5;
-  sun.shadow.camera.far = 150;
-  sun.shadow.camera.left = -45;
-  sun.shadow.camera.right = 45;
-  sun.shadow.camera.top = 45;
-  sun.shadow.camera.bottom = -45;
-  sun.shadow.bias = -0.0004;
-  scene.add(sun);
+  sun.shadow.bias = -0.0003;
+  sun.shadow.normalBias = 0.03;
+  sun.shadow.radius = 3;
+  scene.add(sun, sun.target);
 
-  const rim = new THREE.DirectionalLight(0xdbeafe, 0.55);
-  rim.position.set(-28, 24, -22);
-  scene.add(rim);
-
-  const mapGroup = new THREE.Group();
-  const agentGroup = new THREE.Group();
-  const tracerGroup = new THREE.Group();
-  const fxGroup = new THREE.Group();
-  scene.add(mapGroup, agentGroup, tracerGroup, fxGroup);
-
-  const povGunGroup = new THREE.Group();
-  const povCeramicMat = new THREE.MeshStandardMaterial({ color: 0xf7f5f0, roughness: 0.3, metalness: 0.1 });
-  const povDarkMat = new THREE.MeshStandardMaterial({ color: 0x22252c, roughness: 0.45, metalness: 0.25 });
-  const povAccentMat = new THREE.MeshPhysicalMaterial({ color: 0xe86a33, roughness: 0.18, metalness: 0.05, clearcoat: 1.0, clearcoatRoughness: 0.12 });
-  const povBody = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.11, 0.56), povCeramicMat);
-  povBody.position.set(0.24, -0.21, -0.44);
-  povGunGroup.add(povBody);
-  const povBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.36, 10), povDarkMat);
-  povBarrel.rotation.x = Math.PI / 2;
-  povBarrel.position.set(0.24, -0.19, -0.82);
-  povGunGroup.add(povBarrel);
-  const povRail = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.36), povAccentMat);
-  povRail.position.set(0.24, -0.145, -0.46);
-  povGunGroup.add(povRail);
-  const povHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 14, 12), povAccentMat);
-  povHand.scale.set(1.0, 0.85, 1.35);
-  povHand.position.set(0.24, -0.25, -0.34);
-  povGunGroup.add(povHand);
-  const povMuzzle = new THREE.Mesh(
-    new THREE.SphereGeometry(0.14, 10, 10),
-    new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0 })
-  );
-  povMuzzle.position.set(0.24, -0.19, -1.04);
-  povGunGroup.add(povMuzzle);
-  povGunGroup.visible = false;
-  camera.add(povGunGroup);
+  const base = operatorMaterials(makeMaterials());
+  const effects = new Effects(scene);
+  let mapGroup = null;
+  let operators = [];
+  let views = [];
+  let composer = null;
 
   const st = {
     replay: null,
@@ -163,703 +91,474 @@ export function createArenaEngine(canvas, container, callbacks) {
     killSlowMo: true,
     time: 0,
     camMode: 'orbit',
-    selectedAgent: 0,
-    directorAgent: 0,
+    selected: 0,
+    director: 0,
     directorHold: 0,
     lastTs: 0,
-    lastShotTick: -1,
-    lastKillTick: -1,
-    activeTracers: [],
-    activeKillFx: [],
-    agentMeshes: [],
-    camLookTarget: new THREE.Vector3(),
-    povRecoil: 0,
-    keys: new Set(),
-    rafId: 0
+    shotAt: 0,
+    killAt: 0,
+    look: new THREE.Vector3(),
+    snap: true,
+    raf: 0,
+    frozen: null
   };
+  const info = { dead: [], reload: [], shots: [] };
+
+  /* ---------- quality ---------- */
+
+  function makeComposer() {
+    composer?.dispose();
+    composer = null;
+    if (quality === 0) return;
+    const target = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: quality === 2 ? 4 : 2 });
+    composer = new EffectComposer(renderer, target);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), 0.42, 0.55, 1.25);
+    const full = bloom.setSize.bind(bloom);
+    // Half size looks the same and costs a quarter.
+    bloom.setSize = (w, h) => full(Math.ceil(w / 2), Math.ceil(h / 2));
+    composer.addPass(bloom);
+    composer.addPass(new OutputPass());
+  }
+
+  function applyQuality() {
+    makeComposer();
+    sun.shadow.mapSize.setScalar([1024, 2048, 4096][quality]);
+    sun.shadow.map?.dispose();
+    sun.shadow.map = null;
+    if (st.replay) rebuildMap();
+    resize();
+  }
+
+  // Steps down when the device can't keep up, and never back up: jumping between looks is worse.
+  const pace = { sum: 0, n: 0, slow: 0 };
+  function watchPace(ms) {
+    if (forced !== null || quality === 0 || document.hidden || ms > 400) return;
+    pace.sum += ms;
+    if (++pace.n < 60) return;
+    pace.slow = pace.sum / pace.n > 20 ? pace.slow + 1 : 0;
+    pace.sum = pace.n = 0;
+    if (pace.slow >= 2) {
+      pace.slow = 0;
+      quality--;
+      applyQuality();
+    }
+  }
 
   function resize() {
     const w = container.clientWidth;
     const h = container.clientHeight;
-    if (w > 0 && h > 0) {
-      renderer.setSize(w, h, false);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-    }
+    if (!w || !h) return;
+    // A limit on the pixels, whatever the screen.
+    const limit = Math.sqrt([0.9e6, 1.7e6, 2.4e6][quality] / (w * h));
+    const ratio = Math.min(window.devicePixelRatio || 1, 2, Math.max(0.6, limit));
+    renderer.setPixelRatio(ratio);
+    renderer.setSize(w, h, false);
+    composer?.setPixelRatio(ratio);
+    composer?.setSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
   }
 
-  function clearGroup(g) {
-    while (g.children.length) {
-      const c = g.children[0];
-      g.remove(c);
-    }
+  /* ---------- loading ---------- */
+
+  function release(group) {
+    group.traverse((o) => {
+      if (!o.isMesh) return;
+      o.geometry.dispose();
+    });
+    scene.remove(group);
   }
 
-  function buildMap(mapData) {
-    clearGroup(mapGroup);
-    const floorW = mapData.width + 32;
-    const floorD = mapData.depth + 32;
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(floorW, floorD),
-      new THREE.MeshStandardMaterial({
-        map: createCeramicGridTexture(),
-        roughness: 0.88,
-        metalness: 0.02
-      })
-    );
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.set(mapData.width * 0.5, 0, mapData.depth * 0.5);
-    floor.receiveShadow = true;
-    mapGroup.add(floor);
-
-    for (const b of mapData.boxes) {
-      const sx = Math.max(0.05, b.max[0] - b.min[0]);
-      const sy = Math.max(0.05, b.max[1] - b.min[1]);
-      const sz = Math.max(0.05, b.max[2] - b.min[2]);
-      const geo = new THREE.BoxGeometry(sx, sy, sz);
-
-      let color = 0xe7e4dc;
-      let roughness = 0.72;
-      let metalness = 0.04;
-
-      if (b.material === 'crate') {
-        color = 0xdad5c9;
-        roughness = 0.58;
-      } else if (b.material === 'energy_crate') {
-        color = 0xe86a33;
-        roughness = 0.42;
-      } else if (b.material === 'trim') {
-        color = 0x84c5b2;
-        roughness = 0.5;
-      } else if (sy > 4.5) {
-        color = 0xe3dfd5;
-      }
-
-      const mesh = new THREE.Mesh(
-        geo,
-        new THREE.MeshStandardMaterial({ color, roughness, metalness })
-      );
-      mesh.position.set(
-        (b.min[0] + b.max[0]) * 0.5,
-        (b.min[1] + b.max[1]) * 0.5,
-        (b.min[2] + b.max[2]) * 0.5
-      );
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mapGroup.add(mesh);
-
-      const edges = new THREE.EdgesGeometry(geo);
-      const line = new THREE.LineSegments(
-        edges,
-        new THREE.LineBasicMaterial({ color: 0xc5c0b4, transparent: true, opacity: 0.65 })
-      );
-      line.position.copy(mesh.position);
-      mapGroup.add(line);
+  function rebuildMap() {
+    if (mapGroup) {
+      mapGroup.traverse((o) => {
+        for (const k of ['map', 'emissiveMap']) o.material?.[k]?.dispose();
+        o.material?.dispose();
+      });
+      release(mapGroup);
     }
+    const { map } = st.replay;
+    mapGroup = buildMap(map, quality);
+    scene.add(mapGroup);
+    const cx = map.width / 2;
+    const cz = map.depth / 2;
+    sun.position.copy(SUN).add(new THREE.Vector3(cx, 0, cz));
+    sun.target.position.set(cx, 0, cz);
+    const c = sun.shadow.camera;
+    const r = Math.hypot(map.width, map.depth) / 2 + 1;
+    Object.assign(c, { left: -r, right: r, top: r * 0.82, bottom: -r * 0.82, near: 5, far: 130 });
+    c.updateProjectionMatrix();
   }
 
-  function buildArmouredGoops(operators) {
-    clearGroup(agentGroup);
-    st.agentMeshes.length = 0;
-
-    for (let i = 0; i < operators.length; i++) {
-      const pal = GOOP_PALETTE[i % GOOP_PALETTE.length];
-      const root = new THREE.Group();
-
-      const goopMat = new THREE.MeshPhysicalMaterial({
-        color: pal.hex,
-        roughness: 0.14,
-        metalness: 0.04,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.08,
-        emissive: pal.hex,
-        emissiveIntensity: 0.42
-      });
-      const glassMat = new THREE.MeshPhysicalMaterial({
-        color: 0xeef6ff,
-        roughness: 0.06,
-        metalness: 0.05,
-        transparent: true,
-        opacity: 0.32,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.05,
-        depthWrite: false
-      });
-      const armorDarkMat = new THREE.MeshStandardMaterial({
-        color: 0x2c313c,
-        roughness: 0.34,
-        metalness: 0.42
-      });
-      const armorMidMat = new THREE.MeshStandardMaterial({
-        color: 0x525a6b,
-        roughness: 0.38,
-        metalness: 0.32
-      });
-      const armorTrimMat = new THREE.MeshStandardMaterial({
-        color: 0xe8e6df,
-        roughness: 0.3,
-        metalness: 0.18
-      });
-      const energyMat = new THREE.MeshBasicMaterial({ color: pal.hex });
-      const eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f1117 });
-      const glossMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-
-      const bodyGroup = new THREE.Group();
-      root.add(bodyGroup);
-
-      const leftLeg = new THREE.Group();
-      leftLeg.position.set(-0.14, 0.78, 0);
-      const lHipGlow = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), goopMat);
-      leftLeg.add(lHipGlow);
-      const lThigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.24, 6, 12), armorDarkMat);
-      lThigh.position.y = -0.2;
-      lThigh.castShadow = true;
-      leftLeg.add(lThigh);
-      const lKnee = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 10), armorMidMat);
-      lKnee.position.set(0, -0.38, 0.03);
-      leftLeg.add(lKnee);
-      const lShin = new THREE.Mesh(new THREE.CapsuleGeometry(0.072, 0.24, 6, 12), armorDarkMat);
-      lShin.position.y = -0.54;
-      lShin.castShadow = true;
-      leftLeg.add(lShin);
-      const lBoot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 0.24), armorMidMat);
-      lBoot.position.set(0, -0.72, 0.05);
-      leftLeg.add(lBoot);
-      bodyGroup.add(leftLeg);
-
-      const rightLeg = new THREE.Group();
-      rightLeg.position.set(0.14, 0.78, 0);
-      const rHipGlow = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), goopMat);
-      rightLeg.add(rHipGlow);
-      const rThigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.24, 6, 12), armorDarkMat);
-      rThigh.position.y = -0.2;
-      rThigh.castShadow = true;
-      rightLeg.add(rThigh);
-      const rKnee = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 10), armorMidMat);
-      rKnee.position.set(0, -0.38, 0.03);
-      rightLeg.add(rKnee);
-      const rShin = new THREE.Mesh(new THREE.CapsuleGeometry(0.072, 0.24, 6, 12), armorDarkMat);
-      rShin.position.y = -0.54;
-      rShin.castShadow = true;
-      rightLeg.add(rShin);
-      const rBoot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 0.24), armorMidMat);
-      rBoot.position.set(0, -0.72, 0.05);
-      rightLeg.add(rBoot);
-      bodyGroup.add(rightLeg);
-
-      const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.24), armorDarkMat);
-      pelvis.position.y = 0.82;
-      pelvis.castShadow = true;
-      bodyGroup.add(pelvis);
-
-      const waist = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.13, 0.28, 12), armorMidMat);
-      waist.scale.set(1.05, 1.0, 0.85);
-      waist.position.y = 1.0;
-      waist.castShadow = true;
-      bodyGroup.add(waist);
-
-      const vestGroup = new THREE.Group();
-      vestGroup.position.set(0, 1.24, 0);
-      attachScultaPart(vestGroup, '/assets/models/operator_vest.glb', {
-        pos: [0, 0, 0],
-        rot: [0, Math.PI, 0],
-        scale: 1.08,
-        accentHex: pal.hex,
-        accentNames: ['plate', 'shoulder']
-      });
-      bodyGroup.add(vestGroup);
-
-      const chestCore = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.06, 0.04), energyMat);
-      chestCore.position.set(0, 1.18, 0.22);
-      bodyGroup.add(chestCore);
-
-      const leftArm = new THREE.Group();
-      leftArm.position.set(-0.36, 1.32, 0.02);
-      const lShoulderGlow = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 10), goopMat);
-      leftArm.add(lShoulderGlow);
-      const leftPauldron = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 12), armorDarkMat);
-      leftPauldron.scale.set(1.15, 0.85, 1.15);
-      leftPauldron.position.set(-0.04, 0.06, 0);
-      leftPauldron.castShadow = true;
-      leftArm.add(leftPauldron);
-      const lPauldronAccent = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.14), energyMat);
-      lPauldronAccent.position.set(-0.14, 0.08, 0.04);
-      leftArm.add(lPauldronAccent);
-      const leftArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.34, 6, 12), armorDarkMat);
-      leftArmMesh.position.set(0.03, -0.2, 0.14);
-      leftArmMesh.rotation.x = -Math.PI * 0.32;
-      leftArmMesh.castShadow = true;
-      leftArm.add(leftArmMesh);
-      bodyGroup.add(leftArm);
-
-      const rightArm = new THREE.Group();
-      rightArm.position.set(0.36, 1.32, 0.02);
-      const rShoulderGlow = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 10), goopMat);
-      rightArm.add(rShoulderGlow);
-      const rightPauldron = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 12), armorDarkMat);
-      rightPauldron.scale.set(1.15, 0.85, 1.15);
-      rightPauldron.position.set(0.04, 0.06, 0);
-      rightPauldron.castShadow = true;
-      rightArm.add(rightPauldron);
-      const rPauldronAccent = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.14), energyMat);
-      rPauldronAccent.position.set(0.14, 0.08, 0.04);
-      rightArm.add(rPauldronAccent);
-      const rightArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.34, 6, 12), armorDarkMat);
-      rightArmMesh.position.set(-0.02, -0.18, 0.16);
-      rightArmMesh.rotation.x = -Math.PI * 0.38;
-      rightArmMesh.castShadow = true;
-      rightArm.add(rightArmMesh);
-      bodyGroup.add(rightArm);
-
-      const headGroup = new THREE.Group();
-      headGroup.position.set(0, 1.66, 0);
-      const headBlob = new THREE.Group();
-      attachScultaPart(headBlob, '/assets/models/operator_helmet.glb', {
-        pos: [0, 0, 0],
-        rot: [0, Math.PI, 0],
-        scale: 1.05,
-        accentHex: pal.hex,
-        accentNames: ['visor', 'crest']
-      });
-      headGroup.add(headBlob);
-      bodyGroup.add(headGroup);
-
-      const weaponGroup = new THREE.Group();
-      weaponGroup.position.set(0.28, 1.14, 0.26);
-      attachScultaPart(weaponGroup, '/assets/models/tactical_rifle.glb', {
-        pos: [0, 0, 0.12],
-        rot: [0, Math.PI, 0],
-        scale: 1.15,
-        accentHex: pal.hex,
-        accentNames: ['lens']
-      });
-      const muzzle = new THREE.Mesh(
-        new THREE.SphereGeometry(0.2, 10, 10),
-        new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0 })
-      );
-      muzzle.position.z = 0.82;
-      weaponGroup.add(muzzle);
-      bodyGroup.add(weaponGroup);
-
-      const disc = new THREE.Mesh(
-        new THREE.CircleGeometry(0.56, 28),
-        new THREE.MeshBasicMaterial({ color: pal.hex, side: THREE.DoubleSide, transparent: true, opacity: 0.2 })
-      );
-      disc.rotation.x = -Math.PI / 2;
-      disc.position.y = 0.03;
-      root.add(disc);
-
+  function buildOperators() {
+    for (const o of operators) release(o.root);
+    for (const v of views) if (v) camera.remove(v.group);
+    views = [];
+    operators = st.replay.operators.map((op, i) => {
+      const o = new Operator({ ...op, color: colorOf(op, i) }, i, base);
+      const color = new THREE.Color().setRGB(...colorOf(op, i).map((x) => x / 255), THREE.SRGBColorSpace);
       const ring = new THREE.Mesh(
-        new THREE.RingGeometry(0.52, 0.62, 28),
-        new THREE.MeshBasicMaterial({ color: pal.hex, side: THREE.DoubleSide, transparent: true, opacity: 0.92 })
+        new THREE.RingGeometry(0.4, 0.46, 40).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: color.clone().multiplyScalar(1.5), transparent: true, opacity: 0.85, depthWrite: false })
       );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.05;
-      root.add(ring);
-
-      const coneGeo = new THREE.ConeGeometry(0.28, 0.62, 3);
-      coneGeo.rotateX(Math.PI / 2);
-      const dirArrow = new THREE.Mesh(
-        coneGeo,
-        new THREE.MeshBasicMaterial({ color: pal.hex, transparent: true, opacity: 0.95 })
-      );
-      dirArrow.position.set(0, 0.07, 0.9);
-      root.add(dirArrow);
-
-      agentGroup.add(root);
-      st.agentMeshes.push({
-        root,
-        bodyGroup,
-        torso,
-        pelvis,
-        headGroup,
-        headBlob,
-        leftLeg,
-        rightLeg,
-        leftArm,
-        rightArm,
-        weaponGroup,
-        muzzle,
-        ring,
-        disc,
-        dirArrow
-      });
-    }
+      const arrow = new THREE.Mesh(new THREE.CircleGeometry(0.1, 3).rotateZ(-Math.PI / 2).rotateX(-Math.PI / 2), ring.material);
+      arrow.position.z = 0.58;
+      const mark = new THREE.Group();
+      mark.add(ring, arrow);
+      mark.position.y = 0.03;
+      o.root.add(mark);
+      o.mark = mark;
+      o.color = color;
+      o.alive = true;
+      scene.add(o.root);
+      return o;
+    });
   }
 
-  function resolveCameraCollision(origin, desired) {
-    if (!st.replay?.map?.boxes) return desired;
-    const dir = new THREE.Vector3().subVectors(desired, origin);
-    const maxDist = dir.length();
-    if (maxDist < 0.05) return desired;
-    const invX = Math.abs(dir.x) > 1e-6 ? 1 / dir.x : 1e9;
-    const invY = Math.abs(dir.y) > 1e-6 ? 1 / dir.y : 1e9;
-    const invZ = Math.abs(dir.z) > 1e-6 ? 1 / dir.z : 1e9;
-    let bestT = 1.0;
-    const pad = 0.24;
+  function viewOf(i) {
+    if (!views[i]) {
+      views[i] = new ViewModel(operators[i], base);
+      camera.add(views[i].group);
+    }
+    return views[i];
+  }
+
+  /* ---------- camera ---------- */
+
+  /** How far along a line the first wall is, from 0 to 1. */
+  function firstWall(from, to, pad) {
+    let best = 1;
     for (const b of st.replay.map.boxes) {
-      const tx1 = (b.min[0] - pad - origin.x) * invX;
-      const tx2 = (b.max[0] + pad - origin.x) * invX;
-      let tmin = Math.min(tx1, tx2);
-      let tmax = Math.max(tx1, tx2);
-      const ty1 = (b.min[1] - pad - origin.y) * invY;
-      const ty2 = (b.max[1] + pad - origin.y) * invY;
-      tmin = Math.max(tmin, Math.min(ty1, ty2));
-      tmax = Math.min(tmax, Math.max(ty1, ty2));
-      const tz1 = (b.min[2] - pad - origin.z) * invZ;
-      const tz2 = (b.max[2] + pad - origin.z) * invZ;
-      tmin = Math.max(tmin, Math.min(tz1, tz2));
-      tmax = Math.min(tmax, Math.max(tz1, tz2));
-      if (tmax >= Math.max(0, tmin) && tmin > 0 && tmin < bestT) {
-        bestT = tmin;
+      let near = 0;
+      let far = 1;
+      const o = [from.x, from.y, from.z];
+      const d = [to.x - from.x, to.y - from.y, to.z - from.z];
+      for (let k = 0; k < 3 && near <= far; k++) {
+        const lo = b.min[k] - pad - o[k];
+        const hi = b.max[k] + pad - o[k];
+        if (Math.abs(d[k]) < 1e-7) {
+          if (lo > 0 || hi < 0) near = 2;
+        } else {
+          const a = lo / d[k];
+          const c = hi / d[k];
+          near = Math.max(near, Math.min(a, c));
+          far = Math.min(far, Math.max(a, c));
+        }
       }
+      if (near <= far && near > 0 && near < best) best = near;
     }
-    if (bestT < 1.0) {
-      return origin.clone().addScaledVector(dir, Math.max(0.1, bestT - 0.08));
-    }
-    return desired;
-  }
-
-  function spawnTracer(shot) {
-    const start = new THREE.Vector3(...shot.start);
-    const end = new THREE.Vector3(...shot.end);
-    const dir = new THREE.Vector3().subVectors(end, start);
-    const len = dir.length();
-    if (len < 0.1) return;
-
-    const pal = GOOP_PALETTE[shot.shooter_id % GOOP_PALETTE.length];
-    const group = new THREE.Group();
-    group.position.copy(start).addScaledVector(dir, 0.5);
-    group.lookAt(end);
-
-    const coreGeo = new THREE.CylinderGeometry(0.06, 0.06, len, 6);
-    coreGeo.rotateX(Math.PI / 2);
-    const coreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.98 });
-    group.add(new THREE.Mesh(coreGeo, coreMat));
-
-    const haloGeo = new THREE.CylinderGeometry(0.15, 0.15, len, 6);
-    haloGeo.rotateX(Math.PI / 2);
-    const haloMat = new THREE.MeshBasicMaterial({ color: pal.hex, transparent: true, opacity: 0.55 });
-    group.add(new THREE.Mesh(haloGeo, haloMat));
-
-    tracerGroup.add(group);
-
-    const impactMat = new THREE.MeshBasicMaterial({ color: pal.hex, transparent: true, opacity: 0.95 });
-    const impactMesh = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 8), impactMat);
-    impactMesh.position.copy(end);
-    tracerGroup.add(impactMesh);
-
-    st.activeTracers.push({ group, coreMat, haloMat, impactMesh, impactMat, ttl: 0.4, maxTtl: 0.4 });
-    const shooterMesh = st.agentMeshes[shot.shooter_id];
-    if (shooterMesh) shooterMesh.muzzle.material.opacity = 1.0;
-    if (st.camMode === 'pov' && shot.shooter_id === st.selectedAgent) {
-      st.povRecoil = 1.0;
-      povMuzzle.material.opacity = 1.0;
-    }
-  }
-
-  function spawnKillFx(kill, victimPos) {
-    const pal = GOOP_PALETTE[kill.killer_id % GOOP_PALETTE.length];
-    const fxColor = kill.headshot ? 0xf59e0b : pal.hex;
-
-    const ringGeo = new THREE.RingGeometry(0.28, 0.62, 28);
-    ringGeo.rotateX(-Math.PI / 2);
-    const ringMat = new THREE.MeshBasicMaterial({ color: fxColor, side: THREE.DoubleSide, transparent: true, opacity: 0.95 });
-    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-    ringMesh.position.set(victimPos.x, 0.12, victimPos.z);
-    fxGroup.add(ringMesh);
-
-    const sparks = [];
-    for (let i = 0; i < 14; i++) {
-      const a = (i / 14) * Math.PI * 2 + Math.random() * 0.3;
-      const spd = 2.8 + Math.random() * 3.5;
-      const spMat = new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0xffffff : fxColor, transparent: true, opacity: 1.0 });
-      const spMesh = new THREE.Mesh(new THREE.SphereGeometry(0.15, 8, 8), spMat);
-      spMesh.position.set(victimPos.x, 1.1, victimPos.z);
-      fxGroup.add(spMesh);
-      sparks.push({ mesh: spMesh, mat: spMat, vx: Math.cos(a) * spd, vy: 2.6 + Math.random() * 3.0, vz: Math.sin(a) * spd });
-    }
-    st.activeKillFx.push({ ringMesh, ringMat, sparks, ttl: 1.15, maxTtl: 1.15 });
-    callbacks.onKill?.(kill);
+    return best;
   }
 
   function setCameraMode(mode, preserveView = false) {
     st.camMode = mode;
+    st.snap = true;
     orbit.enabled = mode === 'orbit';
-    if (mode === 'topdown' && st.replay) {
-      const cx = st.replay.map.width * 0.5;
-      const cz = st.replay.map.depth * 0.5;
-      camera.position.set(cx, 54, cz + 0.01);
-      camera.lookAt(cx, 0, cz);
-    } else if (mode === 'orbit' && st.replay) {
-      if (preserveView) {
-        const d = new THREE.Vector3();
-        camera.getWorldDirection(d);
-        orbit.target.copy(camera.position).addScaledVector(d, 10);
-        orbit.update();
-      } else {
-        const cx = st.replay.map.width * 0.5;
-        const cz = st.replay.map.depth * 0.5;
-        camera.position.set(cx + 22, 28, cz + 26);
-        orbit.target.set(cx, 1.0, cz);
-        orbit.update();
-      }
+    if (mode !== 'orbit' || !st.replay) return;
+    const { width, depth } = st.replay.map;
+    if (preserveView) {
+      const d = camera.getWorldDirection(new THREE.Vector3());
+      orbit.target.copy(camera.position).addScaledVector(d, 10);
+    } else {
+      // Narrow screens need more distance to show the whole arena.
+      const back = clamp(1.5 / camera.aspect, 1, 2);
+      camera.position.set(width / 2 + 19 * back, 27 * back, depth / 2 + 35 * back);
+      orbit.target.set(width / 2, 0, depth / 2 + 1);
     }
+    orbit.update();
+  }
+
+  const want = new THREE.Vector3();
+  const head = new THREE.Vector3();
+  const ahead = new THREE.Vector3();
+  const TOP = new THREE.Vector3();
+
+  function lens(fov, near = 0.05) {
+    if (Math.abs(camera.fov - fov) < 0.01 && camera.near === near) return;
+    camera.fov = fov;
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
+
+  function moveCamera(dt, id, a) {
+    for (const v of views) if (v) v.group.visible = false;
+    scene.fog.density = st.camMode === 'topdown' ? 0 : 0.0048;
+    if (st.frozen) {
+      lens(st.frozen.fov || 40);
+      camera.position.set(...st.frozen.from);
+      camera.lookAt(...st.frozen.to);
+      return;
+    }
+    const { width, depth } = st.replay.map;
+    if (st.camMode === 'orbit') {
+      lens(50, 0.3);
+      orbit.update();
+      return;
+    }
+    if (st.camMode === 'topdown') {
+      lens(20, 40);
+      const tall = Math.max(depth + 3, (width + 3) / camera.aspect);
+      TOP.set(width / 2, tall / 2 / Math.tan((10 * Math.PI) / 180) + 4, depth / 2 + 0.01);
+      camera.position.copy(TOP);
+      camera.lookAt(width / 2, 0, depth / 2);
+      return;
+    }
+    const o = operators[id];
+    const pos = o.root.position;
+    const yaw = o.root.rotation.y;
+    ahead.set(Math.sin(yaw) * Math.cos(a.pitch), Math.sin(a.pitch), Math.cos(yaw) * Math.cos(a.pitch));
+
+    if (st.camMode === 'pov') {
+      // As wide as the pictures the models get: 96 degrees across.
+      lens(clamp((2 * Math.atan(Math.tan((48 * Math.PI) / 180) / camera.aspect) * 180) / Math.PI, 40, 88), 0.02);
+      const down = a.dead >= 0 ? clamp(a.dead / 0.5, 0, 1) ** 2 : 0;
+      const eye = lerp(lerp(1.6, 1.14, o.crouch), 0.22, down);
+      camera.position.set(pos.x, pos.y + eye, pos.z);
+      camera.lookAt(want.copy(camera.position).addScaledVector(ahead, 10));
+      if (down) camera.rotateZ(down * 1.1);
+      else {
+        const v = viewOf(id);
+        v.group.visible = true;
+        v.update(a.weapon, { speed: a.speed, reloading: a.reloading, time: st.time }, dt * (st.playing ? st.speed : 0));
+      }
+      return;
+    }
+
+    // Director: over the shoulder, kept out of walls.
+    lens(58);
+    head.set(pos.x, pos.y + lerp(1.55, 1.2, o.crouch), pos.z);
+    want.copy(head).addScaledVector(ahead, -2.9).add(ORTHO.set(-Math.cos(yaw) * 0.85, 0.55, Math.sin(yaw) * 0.85));
+    want.lerpVectors(head, want, Math.max(0.16, firstWall(head, want, 0.18) - 0.03));
+    ahead.multiplyScalar(9).add(head);
+    if (st.snap || camera.position.distanceTo(want) > 12) {
+      camera.position.copy(want);
+      st.look.copy(ahead);
+      st.snap = false;
+    } else {
+      camera.position.lerp(want, settle(8, dt));
+      st.look.lerp(ahead, settle(7, dt));
+    }
+    camera.lookAt(st.look);
+  }
+  const ORTHO = new THREE.Vector3();
+
+  function pickDirector(agents, dt) {
+    st.directorHold -= dt;
+    // The closest kill in time whose killer still stands
+    let kill = null;
+    for (const k of st.replay.kills) {
+      const off = k.time - st.time;
+      if (off > 0.9 || off < -1.2 || !agents[k.killer_id]?.alive) continue;
+      if (!kill || Math.abs(off) < Math.abs(kill.time - st.time)) kill = k;
+    }
+    if (kill) {
+      if (st.director !== kill.killer_id) st.snap = true;
+      st.director = kill.killer_id;
+      st.directorHold = 2.2;
+      return;
+    }
+    const cur = agents[st.director];
+    if (cur?.alive && st.directorHold > 0) return;
+    const busy = agents.find((x) => x.alive && x.id !== st.director && ['ENGAGE', 'TRACK'].includes(x.intent)) || (cur?.alive ? cur : agents.find((x) => x.alive));
+    if (busy) {
+      if (busy.id !== st.director) st.snap = true;
+      st.director = busy.id;
+      st.directorHold = 3;
+    }
+  }
+
+  /* ---------- playing ---------- */
+
+  const tip = new THREE.Vector3();
+  const goal = new THREE.Vector3();
+  const label = new THREE.Vector3();
+  const now = [];
+  const labels = [];
+
+  function rewind() {
+    const { shots, kills } = st.replay;
+    st.shotAt = shots.findIndex((s) => s.time > st.time);
+    if (st.shotAt < 0) st.shotAt = shots.length;
+    st.killAt = kills.findIndex((k) => k.time > st.time);
+    if (st.killAt < 0) st.killAt = kills.length;
+    for (const o of operators) o.fresh = true;
+    st.snap = true;
+  }
+
+  function fire(shot, agents) {
+    const o = operators[shot.shooter_id];
+    if (!o) return;
+    goal.set(...shot.end);
+    const own = st.camMode === 'pov' && shot.shooter_id === st.selected && views[st.selected]?.group.visible;
+    if (own) views[st.selected].muzzle(tip);
+    else o.muzzle(tip);
+    o.kick = 1;
+    if (own) views[st.selected].kick = 1;
+    if (o.weapon.melee) return;
+    const hit = agents.some((a) => a.alive && a.id !== shot.shooter_id && Math.hypot(a.pos[0] - goal.x, a.pos[2] - goal.z) < 0.75 && goal.y < a.pos[1] + 2);
+    effects.flash(tip, own ? 0.1 : 0.4);
+    // From one's own eyes the bullet would fill the screen, so it starts a little ahead.
+    if (own) tip.lerp(goal, Math.min(0.5, 2.5 / tip.distanceTo(goal)));
+    effects.shot(tip, goal, o.color, hit);
   }
 
   function step(dt) {
-    if (!st.replay || !st.replay.frames.length) return;
-    const frames = st.replay.frames;
-    const rate = st.replay.tick_rate;
-
-    let slowMo = false;
-    if (st.playing && st.killSlowMo && st.replay.kills.length) {
-      slowMo = st.replay.kills.some((k) => st.time >= k.time - 0.35 && st.time <= k.time + 0.75);
-    }
-
+    const r = st.replay;
+    if (!r?.frames.length) return;
+    let slow = false;
     if (st.playing) {
-      st.time += dt * (slowMo ? st.speed * 0.25 : st.speed);
-      if (st.time >= st.replay.duration) {
+      slow = st.killSlowMo && r.kills.some((k) => st.time >= k.time - 0.3 && st.time <= k.time + 0.6);
+      const moved = dt * st.speed * (slow ? 0.25 : 1);
+      st.time += moved;
+      if (st.time >= r.duration) {
         st.time = 0;
-        st.lastShotTick = -1;
-        st.lastKillTick = -1;
+        rewind();
       }
     }
+    const matchDt = st.playing ? dt * st.speed * (slow ? 0.25 : 1) : 0;
+    const t = st.time;
+    const exact = Math.max(0, t * r.tick_rate);
+    const i0 = Math.min(r.frames.length - 1, Math.floor(exact));
+    const i1 = Math.min(r.frames.length - 1, i0 + 1);
+    const f = clamp(exact - i0, 0, 1);
+    const f0 = r.frames[i0];
+    const f1 = r.frames[i1];
 
-    const exactIdx = st.time * rate;
-    const idx0 = Math.min(frames.length - 1, Math.max(0, Math.floor(exactIdx)));
-    const idx1 = Math.min(frames.length - 1, idx0 + 1);
-    const alpha = exactIdx - idx0;
-    const f0 = frames[idx0];
-    const f1 = frames[idx1];
+    f0.agents.forEach((a, i) => {
+      const o = operators[i];
+      const b = f1.agents[i];
+      const together = a.alive === b.alive && Math.hypot(b.pos[0] - a.pos[0], b.pos[2] - a.pos[2]) < 1.5;
+      const k = together ? f : 0;
+      let turn = b.yaw - a.yaw;
+      turn -= Math.round(turn / (Math.PI * 2)) * Math.PI * 2;
+      const yaw = a.yaw + turn * k;
+      const y = lerp(a.pos[1], b.pos[1], k);
+      o.root.position.set(lerp(a.pos[0], b.pos[0], k), y, lerp(a.pos[2], b.pos[2], k));
+      o.root.rotation.y = yaw;
+      const vx = together && a.alive ? (b.pos[0] - a.pos[0]) * r.tick_rate : 0;
+      const vz = together && a.alive ? (b.pos[2] - a.pos[2]) * r.tick_rate : 0;
+      const grave = a.alive ? null : within(info.dead[i], t);
+      const load = a.reloading ? within(info.reload[i], t) : null;
+      const s = (now[i] ||= {});
+      s.dead = grave ? t - grave[0] : -1;
+      s.reloading = load ? clamp((t - load[0]) / Math.max(0.3, load[1] - load[0]), 0.001, 1) : 0;
+      s.pitch = lerp(a.pitch, b.pitch, k);
+      s.speed = Math.hypot(vx, vz);
+      s.weapon = a.weapon;
+      const self = st.camMode === 'pov' && i === st.selected && !st.frozen;
+      if (a.alive && !o.alive && !o.fresh && !self) effects.spawn(o.root.position, o.color);
+      o.alive = a.alive;
+      o.useWeapon(a.weapon);
+      const shotsNear = info.shots[i];
+      while (o.shotI > 0 && shotsNear[o.shotI - 1] > t - 0.7) o.shotI--;
+      while (o.shotI < shotsNear.length && shotsNear[o.shotI] < t - 0.7) o.shotI++;
+      const firing = shotsNear[o.shotI] !== undefined && shotsNear[o.shotI] < t + 0.3;
+      o.pose({
+        forward: vx * Math.sin(yaw) + vz * Math.cos(yaw),
+        right: vx * Math.cos(yaw) - vz * Math.sin(yaw),
+        crouching: a.crouching,
+        pitch: s.pitch,
+        aiming: firing || a.intent === 'ENGAGE' || a.intent === 'TRACK',
+        reloading: s.reloading,
+        air: y > 0.08 && Math.abs(b.pos[1] - a.pos[1]) > 0.004,
+        dead: s.dead,
+        time: t
+      }, o.fresh ? 1 : matchDt);
+      o.fresh = false;
+      o.root.visible = !self && s.dead < 1.85;
+      o.mark.visible = a.alive;
+      o.mark.scale.setScalar(st.frozen ? 1 : st.camMode === 'topdown' ? 2.1 : st.camMode === 'orbit' ? 1.5 : 1);
+    });
 
-    if (f0.tick < st.lastShotTick) st.lastShotTick = f0.tick - 1;
-    for (const s of st.replay.shots) {
-      if (s.tick > st.lastShotTick && s.tick <= f0.tick) spawnTracer(s);
+    while (st.shotAt < r.shots.length && r.shots[st.shotAt].time <= t) fire(r.shots[st.shotAt++], f0.agents);
+    while (st.killAt < r.kills.length && r.kills[st.killAt].time <= t) {
+      const kill = r.kills[st.killAt++];
+      const victim = operators[kill.victim_id];
+      if (victim) effects.burst(victim.root.position, operators[kill.killer_id].color, kill.headshot);
+      callbacks.onKill?.(kill);
     }
-    st.lastShotTick = f0.tick;
+    effects.update(st.playing ? matchDt : 0);
 
-    if (f0.tick < st.lastKillTick) st.lastKillTick = f0.tick - 1;
-    for (const k of st.replay.kills) {
-      if (k.tick > st.lastKillTick && k.tick <= f0.tick) {
-        const v = f0.agents[k.victim_id];
-        if (v) spawnKillFx(k, new THREE.Vector3(...v.pos));
-      }
-    }
-    st.lastKillTick = f0.tick;
-
-    for (let i = st.activeTracers.length - 1; i >= 0; i--) {
-      const tr = st.activeTracers[i];
-      tr.ttl -= dt;
-      if (tr.ttl <= 0) {
-        tracerGroup.remove(tr.group, tr.impactMesh);
-        st.activeTracers.splice(i, 1);
-      } else {
-        const frac = tr.ttl / tr.maxTtl;
-        tr.coreMat.opacity = 0.98 * frac;
-        tr.haloMat.opacity = 0.55 * frac;
-        tr.impactMat.opacity = 0.95 * frac;
-        tr.impactMesh.scale.setScalar(0.7 + (1 - frac) * 1.4);
-      }
-    }
-
-    for (let i = st.activeKillFx.length - 1; i >= 0; i--) {
-      const fx = st.activeKillFx[i];
-      fx.ttl -= dt;
-      if (fx.ttl <= 0) {
-        fxGroup.remove(fx.ringMesh);
-        for (const sp of fx.sparks) fxGroup.remove(sp.mesh);
-        st.activeKillFx.splice(i, 1);
-      } else {
-        const frac = fx.ttl / fx.maxTtl;
-        fx.ringMesh.scale.setScalar(1 + (1 - frac) * 6.5);
-        fx.ringMat.opacity = 0.95 * frac;
-        for (const sp of fx.sparks) {
-          sp.vy -= 9.8 * dt;
-          sp.mesh.position.x += sp.vx * dt;
-          sp.mesh.position.y = Math.max(0.08, sp.mesh.position.y + sp.vy * dt);
-          sp.mesh.position.z += sp.vz * dt;
-          sp.mat.opacity = frac;
-        }
-      }
-    }
+    pickDirector(f0.agents, dt);
+    const focus = st.camMode === 'director' ? st.director : st.selected;
+    moveCamera(dt, focus, now[focus]);
+    camera.updateMatrixWorld();
 
     const w = container.clientWidth;
     const h = container.clientHeight;
-    const proj = new THREE.Vector3();
-    const labels = [];
-
-    for (let i = 0; i < f0.agents.length; i++) {
-      const a0 = f0.agents[i];
-      const a1 = f1.agents[i];
-      const m = st.agentMeshes[i];
-      if (!m) continue;
-
-      m.muzzle.material.opacity = Math.max(0, m.muzzle.material.opacity - dt * 10);
-      const x = THREE.MathUtils.lerp(a0.pos[0], a1.pos[0], alpha);
-      const y = THREE.MathUtils.lerp(a0.pos[1], a1.pos[1], alpha);
-      const z = THREE.MathUtils.lerp(a0.pos[2], a1.pos[2], alpha);
-      let dyaw = a1.yaw - a0.yaw;
-      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-      const yaw = a0.yaw + dyaw * alpha;
-
-      const moving = Math.hypot(a1.pos[0] - a0.pos[0], a1.pos[2] - a0.pos[2]) > 0.02;
-      const phase = st.time * 11 + i * 1.7;
-      const liquidWave = Math.sin(st.time * 4.5 + i * 1.3);
-      const liquidWave2 = Math.cos(st.time * 6.2 + i * 2.1);
-      const bob = moving ? Math.abs(Math.sin(phase)) * 0.065 : liquidWave * 0.02;
-      const stride = moving ? Math.sin(phase) * 0.55 : 0;
-
-      const isSelfPov = st.camMode === 'pov' && i === st.selectedAgent;
-      m.root.visible = a0.alive;
-      m.bodyGroup.visible = !isSelfPov;
-      m.ring.visible = !isSelfPov;
-      m.disc.visible = !isSelfPov;
-      m.dirArrow.visible = !isSelfPov;
-      m.root.position.set(x, y, z);
-      m.root.rotation.y = yaw;
-      m.bodyGroup.position.y = bob;
-      m.bodyGroup.scale.y = a0.crouching ? 0.78 : 1.0;
-
-      m.headBlob.scale.set(1.0 + liquidWave2 * 0.07, 1.0 - liquidWave2 * 0.06, 1.0 + liquidWave * 0.06);
-      m.headBlob.position.y = liquidWave * 0.025;
-      m.leftLeg.rotation.x = stride;
-      m.rightLeg.rotation.x = -stride;
-      m.leftArm.rotation.x = -stride * 0.25;
-      m.rightArm.rotation.x = stride * 0.18;
-
-      if (a0.alive && !isSelfPov) {
-        proj.set(x, y + 2.05, z);
-        proj.project(camera);
-        if (proj.z < 1) {
-          labels.push({
-            id: i,
-            name: st.replay.operators[i].name,
-            color: GOOP_PALETTE[i % GOOP_PALETTE.length].css,
-            x: (proj.x * 0.5 + 0.5) * w,
-            y: (-proj.y * 0.5 + 0.5) * h,
-            hp: Math.round(a0.hp)
-          });
-        }
-      }
-    }
-
-    st.directorHold -= dt;
-    const recentKill = st.replay.kills.find((k) => st.time >= k.time - 0.8 && st.time <= k.time + 1.5);
-    if (recentKill && st.directorAgent !== recentKill.killer_id) {
-      st.directorAgent = recentKill.killer_id;
-      st.directorHold = 2.5;
-    } else {
-      const cur = f0.agents[st.directorAgent];
-      if (!cur || !cur.alive || st.directorHold <= 0) {
-        const alive = f0.agents.find((a) => a.alive);
-        if (alive) {
-          st.directorAgent = alive.id;
-          st.directorHold = 3.0;
-        }
-      }
-    }
-
-    const focusId = st.camMode === 'director' ? st.directorAgent : st.selectedAgent;
-    const focusMesh = st.agentMeshes[focusId];
-    const focusA = f0.agents[focusId];
-    const focusNext = f1.agents[focusId] || focusA;
-
-    if (st.camMode !== 'pov') {
-      povGunGroup.visible = false;
-    }
-
-    if (st.camMode === 'topdown') {
-      const cx = st.replay.map.width * 0.5;
-      const cz = st.replay.map.depth * 0.5;
-      camera.position.lerp(new THREE.Vector3(cx, 54, cz + 0.01), 0.14);
-      camera.lookAt(cx, 0, cz);
-    } else if (st.camMode === 'orbit') {
-      orbit.update();
-    } else if (focusMesh && focusA) {
-      const pos = focusMesh.root.position;
-      const yaw = focusMesh.root.rotation.y;
-      const pitch = THREE.MathUtils.lerp(focusA.pitch, focusNext.pitch, alpha);
-      const fwd = new THREE.Vector3(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
-
-      if (st.camMode === 'pov') {
-        const eyeY = focusA.crouching ? 1.24 : 1.56;
-        const eye = new THREE.Vector3(pos.x, pos.y + eyeY, pos.z);
-        camera.position.copy(eye);
-        camera.lookAt(eye.clone().add(fwd.clone().multiplyScalar(24)));
-
-        const pal = GOOP_PALETTE[focusId % GOOP_PALETTE.length];
-        povAccentMat.color.setHex(pal.hex);
-        povGunGroup.visible = focusA.alive;
-        st.povRecoil = Math.max(0, st.povRecoil - dt * 9);
-        povMuzzle.material.opacity = Math.max(0, povMuzzle.material.opacity - dt * 14);
-        const moving = Math.hypot(focusNext.pos[0] - focusA.pos[0], focusNext.pos[2] - focusA.pos[2]) > 0.02;
-        const swayX = moving ? Math.sin(st.time * 10) * 0.012 : Math.sin(st.time * 2.4) * 0.003;
-        const swayY = moving ? Math.abs(Math.cos(st.time * 10)) * 0.012 : Math.cos(st.time * 2.4) * 0.003;
-        povGunGroup.position.set(swayX, -swayY, st.povRecoil * 0.06);
-        povGunGroup.rotation.x = st.povRecoil * 0.08;
-      } else {
-        povGunGroup.visible = false;
-        const target = new THREE.Vector3(pos.x, pos.y + 1.35, pos.z);
-        const desired = new THREE.Vector3(
-          pos.x - Math.sin(yaw) * 4.8 + Math.cos(yaw) * 1.4,
-          pos.y + 3.4,
-          pos.z - Math.cos(yaw) * 4.8 - Math.sin(yaw) * 1.4
-        );
-        camera.position.lerp(resolveCameraCollision(target, desired), 0.14);
-        st.camLookTarget.lerp(target.clone().add(fwd.clone().multiplyScalar(8)), 0.22);
-        camera.lookAt(st.camLookTarget);
-      }
-    }
-
-    callbacks.onFrame?.({
-      time: st.time,
-      duration: st.replay.duration,
-      slowMo,
-      focusId,
-      frame: f0,
-      labels
+    f0.agents.forEach((a, i) => {
+      const l = (labels[i] ||= {});
+      const p = operators[i].root.position;
+      label.set(p.x, p.y + lerp(1.98, 1.52, operators[i].crouch), p.z);
+      l.behind = st.camMode !== 'topdown' && firstWall(camera.position, label, 0) < 1;
+      label.project(camera);
+      l.show = a.alive && !(st.camMode === 'pov' && i === st.selected) && label.z < 1 && Math.abs(label.x) < 1.05 && Math.abs(label.y) < 1.05;
+      l.x = (label.x * 0.5 + 0.5) * w;
+      l.y = (0.5 - label.y * 0.5) * h - (st.camMode === 'topdown' ? 16 : 0);
+      l.hp = a.hp;
     });
+    callbacks.onFrame?.({ time: t, duration: r.duration, slowMo: slow, focusId: focus, frame: f0, labels });
+  }
+
+  function draw() {
+    if (composer) composer.render();
+    else renderer.render(scene, camera);
   }
 
   function animate(ts) {
-    st.rafId = requestAnimationFrame(animate);
-    const dt = Math.min(0.05, (ts - (st.lastTs || ts)) / 1000);
+    st.raf = requestAnimationFrame(animate);
+    const ms = ts - (st.lastTs || ts);
     st.lastTs = ts;
-    step(dt);
-    renderer.render(scene, camera);
+    if (!st.replay) return;
+    watchPace(ms);
+    step(Math.min(0.05, ms / 1000));
+    draw();
   }
 
-  window.addEventListener('resize', resize);
-  st.rafId = requestAnimationFrame(animate);
+  const watcher = new ResizeObserver(resize);
+  watcher.observe(container);
+  applyQuality();
+  st.raf = requestAnimationFrame(animate);
 
-  return {
+  const engine = {
     loadReplay(data) {
       st.replay = data;
       st.time = 0;
-      st.lastShotTick = -1;
-      st.lastKillTick = -1;
-      buildMap(data.map);
-      buildArmouredGoops(data.operators);
-      setCameraMode(st.camMode, false);
+      st.selected = Math.min(st.selected, data.operators.length - 1);
+      st.director = 0;
+      info.dead = stretches(data, (a) => !a.alive);
+      info.reload = stretches(data, (a) => a.reloading);
+      info.shots = data.operators.map((_, i) => data.shots.filter((s) => s.shooter_id === i).map((s) => s.time));
+      now.length = 0;
+      labels.length = 0;
+      effects.clear();
+      rebuildMap();
+      buildOperators();
+      for (const o of operators) o.shotI = 0;
       resize();
+      rewind();
+      setCameraMode(st.camMode);
     },
     setPlaying(v) { st.playing = v; },
     setSpeed(v) { st.speed = v; },
     setKillSlowMo(v) { st.killSlowMo = v; },
     setCameraMode,
-    setSelectedAgent(id) { st.selectedAgent = id; },
+    setSelectedAgent(id) { st.selected = id; },
     seek(t) {
       st.time = t;
-      st.lastShotTick = -1;
-      st.lastKillTick = -1;
+      effects.clear();
+      if (st.replay) rewind();
     },
     resize,
     dispose() {
-      cancelAnimationFrame(st.rafId);
-      window.removeEventListener('resize', resize);
+      cancelAnimationFrame(st.raf);
+      watcher.disconnect();
+      composer?.dispose();
       renderer.dispose();
     }
   };
+  // For looking closely and measuring: ?debug
+  if (query.has('debug')) window.arena = { engine, st, renderer, operators: () => operators, quality: () => quality, step, draw };
+  return engine;
 }
