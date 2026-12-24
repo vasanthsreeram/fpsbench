@@ -11,7 +11,7 @@ fight in a small 3D arena where every match can be repeated exactly. Models are 
   color is called, and the model picks how far to turn and how high to aim. The targets move on for
   as long as it thinks, so a hit takes good aim, a fast answer and a guess at where the target will be.
 
-This is a rewrite of the Rust version, which is on the `main` branch.
+This is a rewrite of the Rust version, which is on the `rust` branch.
 
 Latest results: [results/leaderboard.md](results/leaderboard.md).
 
@@ -63,6 +63,18 @@ For live matches, `scripts/intent_bridge.py` turns a model's answers into plans 
 
 It lists every match under `runs/` that was played with `--replay`. `--stream-port 8080` shows a running match in
 the browser, and `--broadcast` records 1080p.
+
+## Speed
+
+Against the Rust version, on the same MacBook (M5), the middle of five runs:
+
+| Job | Rust | Blood | |
+|---|--:|--:|---|
+| 300 s match, results only | 8.57 s | 0.08 s | 111 times faster, because Blood skips pictures nobody looks at |
+| 300 s match with a replay | 4.42 s | 1.07 s | 4.1 times faster |
+| 20 s match with recording | 0.61 s | 0.37 s | 1.7 times faster |
+| 3 s broadcast in 1080p | 4.61 s | 3.95 s | 1.2 times faster |
+| Drawing alone, pictures a second | 850 | 733 | 14% slower |
 
 ## Checks
 
