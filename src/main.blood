@@ -4,6 +4,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
     provide { Libm, std.tasks.PoolTasks } {
         // A model program or a browser that hangs up early must not end the match.
         std.sys.Process.ignore_sigpipe()
+        if std.os.args().len() > 0 && std.os.args()[0] == "film" { return film_main(std.os.args()) }
         let cfg = try { Config.parse(std.os.args())? } catch {
             UsageError { why } => {
                 std.sys.Stdio.eprintln("error: $why")

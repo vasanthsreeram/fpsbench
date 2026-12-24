@@ -1,0 +1,338 @@
+namespace fpsbench
+
+// Reads a replay and plans the film: what every picture shows, and from where.
+
+/// One agent at one tick.
+@derive(Copy)
+pub struct Still {
+    pub at: Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub hp: f32
+    pub alive: bool
+    pub crouching: bool
+    pub reloading: bool
+    pub busy: bool
+    pub gun: u64
+    pub ammo: u32
+    pub kills: u32
+    pub deaths: u32
+}
+
+@derive(Copy)
+pub struct Bullet { pub time: f32, pub shooter: u64, pub from_: Vec3, pub to: Vec3 }
+
+@derive(Copy)
+pub struct Kill { pub time: f32, pub killer: u64, pub victim: u64, pub headshot: bool }
+
+/// One call on the practice range.
+pub struct FilmCall { pub drill: str, pub start: f32, pub look: f32, pub shot: f32, pub target: u64, pub hit: bool, pub hit_id: Option<u64>, pub error_deg: f32, pub latency_ms: f32 }
+
+pub struct Cast { pub name: str, pub model: str, pub color: [u8; 3], pub style: u64, pub portrait: str }
+
+pub struct FilmReplay {
+    pub map: FilmMap
+    pub cast: Vec<Cast>
+    pub rate: f32
+    pub length: f32
+    /// Tick after tick, one for each agent.
+    pub stills: Vec<Still>
+    pub bullets: Vec<Bullet>
+    pub kills: Vec<Kill>
+    pub range: bool
+    pub player: str
+    pub calls: Vec<FilmCall>
+}
+
+pub struct BadReplay { pub why: str }
+
+priv fn part_of(v: std.json.Value, key: str) -> view std.json.Value from { v } fails { BadReplay } {
+    let .Some(x) = v.get_view(key) else { fail BadReplay { why: "$key is missing" } }
+    x
+}
+
+priv fn list_len(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.len() } else { 0 } }
+priv fn num_or(v: std.json.Value, key: str, other: f32) -> f32 { if v.get_view(key) is .Some(x) { (x.as_f64() ?? other.to_f64()).to_f32() } else { other } }
+priv fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+priv fn three(v: std.json.Value, key: str) -> Vec3 fails { BadReplay } {
+    let x = part_of(v, key)?
+    let n: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { if x.at_view(i) is .Some(e) { n[i] = (e.as_f64() ?? 0.0).to_f32() } }
+    vec3(n[0], n[1], n[2])
+}
+
+priv fn rgb_of(v: std.json.Value, key: str) -> [u8; 3] fails { BadReplay } {
+    let c = three(v, key)?
+    [c.x.to_u8(), c.y.to_u8(), c.z.to_u8()]
+}
+
+const GUN_NAMES: [str; 6] = ["RIFLE", "CARBINE", "SNIPER", "SMG", "PISTOL", "KNIFE"]
+
+/// The place of a weapon in the table, by its neutral name or the match's own.
+priv fn gun_index(name: str) -> u64 {
+    match std.text.ascii_upper_str(name) { "CARBINE" | "PHANTOM" => 1, "SNIPER" | "OPERATOR" => 2, "SMG" | "SPECTRE" => 3, "PISTOL" | "SHERIFF" => 4, "KNIFE" => 5, _ => 0 }
+}
+
+pub fn FilmReplay.read(raw: [u8]) -> FilmReplay fails { BadReplay, std.json.Bad } {
+    let v = std.json.Value.parse_bytes(raw)?
+    let m = part_of(v, "map")?
+    let boxes: Vec<FilmBox> = []
+    let list = part_of(m, "boxes")?
+    for i in 0..list.len() {
+        let .Some(b) = list.at_view(i) else { continue }
+        let stuff: Stuff = match text_at(b, "material") ?? "" { "crate" => .Crate, "energy_crate" => .Energy, "trim" => .Trim, "platform" => .Platform, _ => .Wall }
+        boxes.push(FilmBox { lo: three(b, "min")?, hi: three(b, "max")?, color: linear_rgb(rgb_of(b, "color")?), stuff })
+    }
+    let range = (text_at(v, "mode") ?? "") == "range"
+    let map = FilmMap { width: num_or(m, "width", 60.0), depth: num_or(m, "depth", 52.0), arena: (text_at(m, "name") ?? "") != "PRACTICE RANGE" && !range, boxes }
+
+    let cast: Vec<Cast> = []
+    let ops = part_of(v, "operators")?
+    for i in 0..ops.len() {
+        let .Some(o) = ops.at_view(i) else { continue }
+        let portrait = text_at(o, "portrait") ?? ""
+        let style = i % 5
+        for k in 0..5u64 { if portrait.contains(PEOPLE[k]) { style = k } }
+        cast.push(Cast { name: text_at(o, "name") ?? "", model: tidy_model(text_at(o, "model") ?? "bot"), color: rgb_of(o, "color")?, style, portrait })
+    }
+    if cast.is_empty() { fail BadReplay { why: "it has no operators" } }
+
+    let stills: Vec<Still> = []
+    let frames = part_of(v, "frames")?
+    for i in 0..frames.len() {
+        let .Some(f) = frames.at_view(i) else { continue }
+        let agents = part_of(f, "agents")?
+        if agents.len() != cast.len() { fail BadReplay { why: "frame $i has another number of agents" } }
+        for k in 0..agents.len() {
+            let .Some(a) = agents.at_view(k) else { continue }
+            stills.push(Still {
+                at: three(a, "pos")?, yaw: num_or(a, "yaw", 0.0), pitch: num_or(a, "pitch", 0.0), hp: num_or(a, "hp", 0.0), alive: is_true(a, "alive"), crouching: is_true(a, "crouching"),
+                reloading: is_true(a, "reloading"), busy: (text_at(a, "intent") ?? "") is "ENGAGE" | "TRACK", gun: gun_index(text_at(a, "weapon") ?? ""),
+                ammo: num_or(a, "ammo", 0.0).to_u32(), kills: num_or(a, "kills", 0.0).to_u32(), deaths: num_or(a, "deaths", 0.0).to_u32()
+            })
+        }
+    }
+    if stills.is_empty() { fail BadReplay { why: "it has no frames" } }
+    let bullets: Vec<Bullet> = []
+    for i in 0..list_len(v, "shots") {
+        let .Some(s) = part_of(v, "shots")?.at_view(i) else { continue }
+        bullets.push(Bullet { time: num_or(s, "time", 0.0), shooter: std.num.min(whole_at(s, "shooter_id") ?? 0, cast.len() - 1), from_: three(s, "start")?, to: three(s, "end")? })
+    }
+    let kills: Vec<Kill> = []
+    for i in 0..list_len(v, "kills") {
+        let .Some(k) = part_of(v, "kills")?.at_view(i) else { continue }
+        kills.push(Kill { time: num_or(k, "time", 0.0), killer: std.num.min(whole_at(k, "killer_id") ?? 0, cast.len() - 1), victim: std.num.min(whole_at(k, "victim_id") ?? 0, cast.len() - 1), headshot: is_true(k, "headshot") })
+    }
+    let calls: Vec<FilmCall> = []
+    for i in 0..list_len(v, "calls") {
+        let .Some(c) = part_of(v, "calls")?.at_view(i) else { continue }
+        calls.push(FilmCall {
+            drill: text_at(c, "drill") ?? "", start: num_or(c, "start", 0.0), look: num_or(c, "look", 0.0), shot: num_or(c, "shot", 0.0), target: std.num.min(whole_at(c, "target_id") ?? 0, cast.len() - 1),
+            hit: is_true(c, "hit"), hit_id: whole_at(c, "hit_id"), error_deg: num_or(c, "error_deg", 0.0), latency_ms: num_or(c, "latency_ms", 0.0)
+        })
+    }
+    let rate = num_or(v, "tick_rate", 30.0).max(1.0)
+    let length = (stills.len() / cast.len()).to_f32() / rate
+    let player = tidy_model(text_at(v, "player") ?? cast[0].model)
+    FilmReplay { map, cast, rate, length, stills, bullets, kills, range, player, calls }
+}
+
+/// A model's name without its maker, its size on disk, or how it was asked.
+pub fn tidy_model(id: str) -> str {
+    if id == "bot" { return "bot" }
+    let name = id.replace("http-vision:", "").replace("kh-vision:", "")
+    let parts = name.split("/")
+    let tail = parts[parts.len() - 1].clone()
+    for end in ["-MLX-8bit", "-MLX-4bit", "-MLX-fp16", ":free"] { tail = tail.replace(end, "") }
+    tail
+}
+
+@derive(Copy, Eq)
+pub enum FilmView { Auto, Player, Follow, Top }
+
+/// One picture of the film.
+pub struct Take {
+    pub time: f32
+    pub cam: FilmCam
+    pub focus: u64
+    /// Seen through the focus's own eyes.
+    pub own: bool
+    pub top: bool
+    pub slow: bool
+    pub actors: Vec<Actor>
+}
+
+/// What the plan remembers from picture to picture.
+priv struct Reel { motions: Vec<Motion>, eye: Vec3, look: Vec3, snap: bool, own: bool, focus: u64, held: f32, dead_eye: Vec3 }
+
+/// The first wall between two places, from 0 to 1.
+priv fn first_wall(map: FilmMap, from_: Vec3, to: Vec3, pad: f32) -> f32 {
+    let d = to.sub(from_)
+    let inv = vec3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+    let best: f32 = 1.0
+    for b in map.boxes {
+        let lo = b.lo.sub(vec3(pad, pad, pad))
+        let hi = b.hi.add(vec3(pad, pad, pad))
+        let near = ((lo.x - from_.x) * inv.x).min((hi.x - from_.x) * inv.x).max(((lo.y - from_.y) * inv.y).min((hi.y - from_.y) * inv.y)).max(((lo.z - from_.z) * inv.z).min((hi.z - from_.z) * inv.z))
+        if near > 0.0 && near < best && through(FilmBox { lo, hi, ..b }, from_, inv, 1.0) > 0.0 { best = near }
+    }
+    best
+}
+
+/// How much of the way to go in a time, for smooth moves.
+priv fn ease(rate: f32, dt: f32) -> f32 { 1.0 - std.f32.exp(-rate * dt) }
+
+/// Who the film is about: the player with a model, or else the best one.
+priv fn FilmReplay.star(r: FilmReplay) -> u64 {
+    if r.range { return 0 }
+    let best: u64 = 0
+    let last = r.stills.len() - r.cast.len()
+    for i in 0..r.cast.len() {
+        if r.cast[i].model != "bot" { return i }
+        if r.stills[last + i].kills > r.stills[last + best].kills { best = i }
+    }
+    best
+}
+
+/// Every agent at a moment between two ticks.
+pub fn FilmReplay.actors(r: FilmReplay, t: f32, dt: f32, mut motions: Vec<Motion>) -> Vec<Actor> {
+    let n = r.cast.len()
+    let ticks = r.stills.len() / n
+    // The first tick is at one tick's time.
+    let exact = (t * r.rate - 1.0).clamp(0.0, (ticks - 1).to_f32())
+    let i0 = exact.to_u64()
+    let i1 = std.num.min(i0 + 1, ticks - 1)
+    let f = exact - i0.to_f32()
+    let out: Vec<Actor> = []
+    for id in 0..n {
+        let a = r.stills[i0 * n + id]
+        let b = r.stills[i1 * n + id]
+        let together = a.alive == b.alive && a.at.dist_xz(b.at) < 1.5
+        let k = if together { f } else { 0.0 }
+        let yaw = a.yaw + wrap_angle(b.yaw - a.yaw) * k
+        let v = if together && a.alive { b.at.sub(a.at).scale(r.rate) } else { ZERO }
+        let (s, c) = yaw.sin_cos()
+        let m = motions[id]
+        let soft = ease(12.0, dt)
+        // The bodies count x to their left.
+        m.right = mix(m.right, -(v.x * c - v.z * s), soft)
+        m.forward = mix(m.forward, v.x * s + v.z * c, soft)
+        m.crouch = mix(m.crouch, if a.crouching { 1.0 } else { 0.0 }, ease(11.0, dt))
+        let near_shot = false
+        let since: f32 = 9.0
+        for x in r.bullets {
+            if x.shooter != id || x.time > t + 0.3 { continue }
+            if x.time > t - 0.7 { near_shot = true }
+            if x.time <= t { since = since.min(t - x.time) }
+        }
+        let aiming = near_shot || a.busy
+        m.aim = mix(m.aim, if aiming { 1.0 } else { 0.0 }, ease(if aiming { 18.0 } else { 5.0 }, dt))
+        m.kick = (1.0 - since * 8.5).max(0.0)
+        let run = (m.speed() / 5.4).clamp(0.0, 1.0)
+        m.phase += m.speed() * dt / (mix(0.95, 2.15, run) * mix(1.0, 0.72, m.crouch))
+        motions[id] = m
+        out.push(Actor {
+            at: a.at.lerp(b.at, k), yaw, pitch: mix(a.pitch, b.pitch, k), motion: m, alive: a.alive, air: !r.range && a.at.y > 0.08 && (b.at.y - a.at.y).abs() > 0.004,
+            reload: if a.reloading { r.stretch(id, i0, { s => s.reloading }).0 } else { 0.0 }, dead: if a.alive { -1.0 } else { r.stretch(id, i0, { s => !s.alive }).1 + f / r.rate },
+            back: if a.alive { r.stretch(id, i0, { s => s.alive }).1 + f / r.rate } else { 0.0 }, hp: a.hp, ammo: a.ammo, gun: a.gun, kills: a.kills, deaths: a.deaths
+        })
+    }
+    out
+}
+
+/// How far a tick is in the run of ticks for which something holds: as a part, and in seconds.
+priv fn FilmReplay.stretch(r: FilmReplay, id: u64, tick: u64, holds: Still -> bool from { holds }) -> (f32, f32) {
+    let n = r.cast.len()
+    let from_ = tick
+    while from_ > 0 && tick - from_ < 120 && holds(r.stills[(from_ - 1) * n + id]) { from_ -= 1 }
+    let to = tick
+    while (to + 1) * n < r.stills.len() && to - tick < 120 && holds(r.stills[(to + 1) * n + id]) { to += 1 }
+    (((tick - from_).to_f32() + 0.5) / (to - from_ + 1).to_f32(), (tick - from_).to_f32() / r.rate)
+}
+
+/// Whether the star gets a kill around a moment.
+priv fn FilmReplay.kill_near(r: FilmReplay, id: u64, t: f32, before: f32, after: f32) -> bool {
+    for k in r.kills { if k.killer == id && t > k.time - before && t < k.time + after { return true } }
+    false
+}
+
+const SLOW: f32 = 0.35
+
+/// Plans every picture from `from_` to `to`, both in the match's time.
+pub fn FilmReplay.plan(r: FilmReplay, view_: FilmView, from_: f32, to: f32, fps: f32, w: u64, h: u64) -> Vec<Take> {
+    let out: Vec<Take> = []
+    let star = r.star()
+    let reel = Reel { motions: [Motion { phase: i.to_f32() * 0.37 } for i in 0..r.cast.len()], eye: ZERO, look: ZERO, snap: true, own: view_ == .Player || r.range, focus: star, held: 0.0, dead_eye: ZERO }
+    let _ = r.actors(from_, 1.0, mut reel.motions)
+    let t = from_
+    while t < to {
+        let slow = !r.range && view_ != .Top && r.kill_near(star, t, 0.22, 0.4)
+        let dt = 1.0 / fps
+        let step = dt * (if slow { SLOW } else { 1.0 })
+        let actors = r.actors(t, step, mut reel.motions)
+        let a = actors[star]
+        reel.held += dt
+        if view_ == .Auto && !r.range {
+            // Every life starts from the other side, and a long one changes sides when nothing happens.
+            let calm = !r.kill_near(star, t, 2.0, 1.5)
+            if (a.alive && a.back < 0.04 && reel.held > 1.0) || (a.alive && reel.held > 8.0 && calm && a.back > 1.0) {
+                reel.own = !reel.own
+                reel.held = 0.0
+                reel.snap = true
+            }
+        }
+        let top = view_ == .Top
+        let own = reel.own && a.alive && !top && view_ != .Follow
+        let cam = if top { top_cam(r.map, w, h) } else if own { own_cam(a, w, h) } else { reel.follow(r.map, a, dt, step, w, h) }
+        if own { reel.snap = true }
+        out.push(Take { time: t, cam, focus: star, own, top, slow, actors })
+        t += step
+    }
+    out
+}
+
+/// As wide as the pictures the models get, but never too tall.
+priv fn own_cam(a: Actor, w: u64, h: u64) -> FilmCam {
+    let eye = vec3(a.at.x, a.at.y + mix(1.6, 1.14, a.motion.crouch), a.at.z)
+    let (sy, cy) = a.yaw.sin_cos()
+    let (sp, cp) = a.pitch.sin_cos()
+    let wide = 2.0 * ((48.0f32 * RADS_PER_DEG).tan().min((44.0f32 * RADS_PER_DEG).tan() * w.to_f32() / h.to_f32())).atan()
+    FilmCam.look(eye, vec3(sy * cp, sp, cy * cp), wide, w)
+}
+
+priv fn top_cam(map: FilmMap, w: u64, h: u64) -> FilmCam {
+    let aspect = w.to_f32() / h.to_f32()
+    let tall = (map.depth + 3.0).max((map.width + 3.0) / aspect)
+    let half = 10.0f32 * RADS_PER_DEG
+    FilmCam.look(vec3(map.width * 0.5, tall * 0.5 / half.tan() + 4.0, map.depth * 0.5), vec3(0.0, -1.0, 0.0), 2.0 * (half.tan() * aspect).atan(), w)
+}
+
+/// Over the shoulder and kept out of the walls. When its person dies it stays and watches.
+priv fn Reel.follow(mut reel: Reel, map: FilmMap, a: Actor, dt: f32, step: f32, w: u64, h: u64) -> FilmCam {
+    let (s, c) = a.yaw.sin_cos()
+    let wide = 2.0 * ((28.0f32 * RADS_PER_DEG).tan() * w.to_f32() / h.to_f32()).atan()
+    let ahead = vec3(s * a.pitch.cos(), a.pitch.sin(), c * a.pitch.cos())
+    let head = vec3(a.at.x, a.at.y + mix(1.55, 1.2, a.motion.crouch), a.at.z)
+    if a.dead >= 0.0 && a.dead > 0.05 && !reel.snap {
+        // A slow rise above the body.
+        reel.eye = reel.eye.lerp(reel.dead_eye.add(vec3(0.0, 1.1, 0.0)), ease(1.2, dt))
+        reel.look = reel.look.lerp(vec3(a.at.x - s * 0.8, 0.3, a.at.z - c * 0.8), ease(3.0, dt))
+    } else {
+        let want = head.add(ahead.scale(-3.0)).add(vec3(c * 0.95, 0.5, -s * 0.95))
+        want = head.lerp(want, (first_wall(map, head, want, 0.18) - 0.03).max(0.16))
+        let look = head.add(ahead.scale(9.0))
+        if reel.snap || reel.eye.dist(want) > 12.0 {
+            reel.eye = want
+            reel.look = look
+            reel.snap = false
+        } else {
+            reel.eye = reel.eye.lerp(want, ease(9.0, step))
+            reel.look = reel.look.lerp(look, ease(7.5, step))
+        }
+        // Easing cuts corners, and must not go through one.
+        reel.eye = head.lerp(reel.eye, (first_wall(map, head, reel.eye, 0.12) - 0.02).max(0.1))
+        reel.dead_eye = reel.eye
+    }
+    FilmCam.look(reel.eye, reel.look.sub(reel.eye).normalized(), wide, w)
+}

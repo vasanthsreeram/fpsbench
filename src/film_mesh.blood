@@ -1,0 +1,312 @@
+namespace fpsbench
+
+// Solid shapes for the film: the operators and weapons, built once from the tables in three levels of detail.
+
+/// A turn as three axes: where x, y and z end up.
+@derive(Copy)
+pub struct Turn { pub x: Vec3, pub y: Vec3, pub z: Vec3 }
+
+const NO_TURN: Turn = Turn { x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, z: Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+
+@inline
+pub fn Turn.apply(t: Turn, v: Vec3) -> Vec3 {
+    vec3(t.x.x * v.x + t.y.x * v.y + t.z.x * v.z, t.x.y * v.x + t.y.y * v.y + t.z.y * v.z, t.x.z * v.x + t.y.z * v.y + t.z.z * v.z)
+}
+
+/// The turn undone.
+@inline
+pub fn Turn.back(t: Turn, v: Vec3) -> Vec3 { vec3(t.x.dot(v), t.y.dot(v), t.z.dot(v)) }
+
+pub fn Turn.then(outer: Turn, inner: Turn) -> Turn { Turn { x: outer.apply(inner.x), y: outer.apply(inner.y), z: outer.apply(inner.z) } }
+
+pub fn turn_x(a: f32) -> Turn {
+    let (s, c) = a.sin_cos()
+    Turn { y: vec3(0.0, c, s), z: vec3(0.0, -s, c), ..NO_TURN }
+}
+
+pub fn turn_y(a: f32) -> Turn {
+    let (s, c) = a.sin_cos()
+    Turn { x: vec3(c, 0.0, -s), z: vec3(s, 0.0, c), ..NO_TURN }
+}
+
+pub fn turn_z(a: f32) -> Turn {
+    let (s, c) = a.sin_cos()
+    Turn { x: vec3(c, s, 0.0), y: vec3(-s, c, 0.0), ..NO_TURN }
+}
+
+/// Around z, then y, then x, as the viewer's parts are turned.
+pub fn turn_xyz(r: Vec3) -> Turn { turn_x(r.x).then(turn_y(r.y)).then(turn_z(r.z)) }
+/// Around z, then x, then y, as its bodies are.
+pub fn turn_yxz(x: f32, y: f32, z: f32) -> Turn { turn_y(y).then(turn_x(x)).then(turn_z(z)) }
+
+/// Where a part of a body is, and which way it is turned.
+@derive(Copy)
+pub struct Place { pub at: Vec3 = ZERO, pub turn: Turn = NO_TURN }
+
+@inline
+pub fn Place.apply(p: Place, v: Vec3) -> Vec3 { p.turn.apply(v).add(p.at) }
+pub fn Place.then(outer: Place, inner: Place) -> Place { Place { at: outer.apply(inner.at), turn: outer.turn.then(inner.turn) } }
+
+@derive(Copy, Eq)
+pub enum Skin { Skin, Cloth, Plate, Metal, Glass, Glow, Hood, Gloss }
+
+/// How a part looks. The color is linear light.
+@derive(Copy)
+pub struct Finish { pub color: Vec3, pub skin: Skin }
+
+@derive(Copy)
+pub struct Corner3 { pub at: Vec3, pub normal: Vec3 }
+
+/// Three corners and the finish they have.
+@derive(Copy)
+pub struct Facet { pub a: u32, pub b: u32, pub c: u32, pub finish: u32 }
+
+pub struct Mesh { pub corners: Vec<Corner3> = [], pub facets: Vec<Facet> = [] }
+
+/// One bone, from fine to coarse.
+pub struct Bone { pub levels: Vec<Mesh> }
+
+const LEVELS: u64 = 3
+
+pub fn to_linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+pub fn linear_rgb(c: [u8; 3]) -> Vec3 { vec3(to_linear(c[0].to_f32() / 255.0), to_linear(c[1].to_f32() / 255.0), to_linear(c[2].to_f32() / 255.0)) }
+
+pub fn hex(s: str) -> [u8; 3] {
+    let n: [u8; 6] = [0; 6]
+    for i in 0..6u64 {
+        let c = s.byte(s.len() - 6 + i)
+        n[i] = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+    }
+    [n[0] * 16 + n[1], n[2] * 16 + n[3], n[4] * 16 + n[5]]
+}
+
+/// The shades an operator's color gives for cloth, armor and lights.
+@derive(Copy)
+pub struct Tones { hue: f32, sat: f32 }
+
+pub fn Tones.of(rgb: [u8; 3]) -> Tones {
+    let c = linear_rgb(rgb)
+    let hi = c.x.max(c.y).max(c.z)
+    let lo = c.x.min(c.y).min(c.z)
+    let d = hi - lo
+    if d < 0.00001 { return Tones { hue: 0.0, sat: 0.0 } }
+    let l = (hi + lo) * 0.5
+    let hue = if hi == c.x { (c.y - c.z) / d + (if c.y < c.z { 6.0 } else { 0.0 }) } else if hi == c.y { (c.z - c.x) / d + 2.0 } else { (c.x - c.y) / d + 4.0 }
+    Tones { hue: hue / 6.0, sat: if l <= 0.5 { d / (hi + lo) } else { d / (2.0 - hi - lo) } }
+}
+
+priv fn Tones.shade(t: Tones, s: f32, l: f32) -> Vec3 {
+    let sat = (t.sat * s).min(1.0)
+    let q = if l <= 0.5 { l * (1.0 + sat) } else { l + sat - l * sat }
+    let p = 2.0 * l - q
+    vec3(hue_part(p, q, t.hue + 1.0 / 3.0), hue_part(p, q, t.hue), hue_part(p, q, t.hue - 1.0 / 3.0))
+}
+
+priv fn hue_part(p: f32, q: f32, hue: f32) -> f32 {
+    let t = if hue < 0.0 { hue + 1.0 } else if hue > 1.0 { hue - 1.0 } else { hue }
+    if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * 6.0 * (2.0 / 3.0 - t) } else { p }
+}
+
+pub fn Tones.named(t: Tones, name: str) -> Vec3 {
+    if name.starts_with("#") { return linear_rgb(hex(name)) }
+    match name { "cloth" => t.shade(0.62, 0.17), "dark" => t.shade(0.42, 0.1), "glow" => t.shade(1.0, 0.5), "pale" => t.shade(1.0, 0.6), _ => t.shade(0.84, 0.33) }
+}
+
+/// Moves a shape to its place on the bone.
+@derive(Copy)
+priv struct Fit { turn: Turn, at: Vec3, scale: Vec3, finish: u32 }
+
+priv fn Mesh.corner(mut m: Mesh, f: Fit, at: Vec3, n: Vec3) {
+    let p = f.turn.apply(vec3(at.x * f.scale.x, at.y * f.scale.y, at.z * f.scale.z)).add(f.at)
+    m.corners.push(Corner3 { at: p, normal: f.turn.apply(vec3(n.x / f.scale.x, n.y / f.scale.y, n.z / f.scale.z)).normalized() })
+}
+
+/// Joins the corners pushed last, `rows` rows of `cols`, into a skin.
+priv fn Mesh.skin(mut m: Mesh, f: Fit, cols: u32, rows: u32) {
+    let first = m.corners.len().to_u32() - cols * rows
+    for r in 0..rows - 1 {
+        for c in 0..cols - 1 {
+            let a = first + r * cols + c
+            m.facet(a, a + 1, a + cols, f)
+            m.facet(a + 1, a + cols + 1, a + cols, f)
+        }
+    }
+}
+
+/// Adds three corners, turned so that the front is where their normals point.
+priv fn Mesh.facet(mut m: Mesh, a: u32, b: u32, c: u32, f: Fit) {
+    let (pa, pb, pc) = (m.corners[a.to_u64()], m.corners[b.to_u64()], m.corners[c.to_u64()])
+    let n = pb.at.sub(pa.at).cross(pc.at.sub(pa.at))
+    if n.dot(n) < 0.00000000000001 { return }
+    let front = n.dot(pa.normal.add(pb.normal).add(pc.normal)) >= 0.0
+    m.facets.push(if front { Facet { a, b, c, finish: f.finish } } else { Facet { a, b: c, c: b, finish: f.finish } })
+}
+
+/// A box with round edges. `top` narrows it upwards: the top's width and depth, and how far it moves forward.
+priv fn Mesh.box(mut m: Mesh, f: Fit, size: Vec3, r: f32, top: Vec3, fine: bool) {
+    let h = size.scale(0.5)
+    let steps: u64 = if fine && r > 0.0008 { 4 } else { 2 }
+    for face in 0..6u64 {
+        let axis = face / 2
+        let side: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        for i in 0..steps {
+            for j in 0..steps {
+                let a: [f32; 3] = [side, side, side]
+                let n: [f32; 3] = [0.0, 0.0, 0.0]
+                // Along the face: the edge, where the round part starts, where it starts again, the edge.
+                let u = (axis + 1) % 3
+                let v = (axis + 2) % 3
+                n[axis] = if steps == 4 { side / 3.0 } else { side }
+                a[u] = if i * 2 < steps { -1.0 } else { 1.0 }
+                a[v] = if j * 2 < steps { -1.0 } else { 1.0 }
+                if steps == 4 {
+                    if i == 0 || i == 3 { n[u] = a[u] / 3.0 }
+                    if j == 0 || j == 3 { n[v] = a[v] / 3.0 }
+                }
+                let nn = vec3(n[0], n[1], n[2]).normalized()
+                let k: f32 = if steps == 4 { r } else { 0.0 }
+                let p = vec3(a[0] * (h.x - k) + nn.x * k, a[1] * (h.y - k) + nn.y * k, a[2] * (h.z - k) + nn.z * k)
+                let t = p.y / size.y + 0.5
+                let (sx, sz) = (1.0 + (top.x / size.x - 1.0) * t, 1.0 + (top.y / size.z - 1.0) * t)
+                let nx = nn.x / sx
+                let nz = nn.z / sz
+                let ny = nn.y - (p.x * (top.x / size.x - 1.0) * nx + (p.z * (top.y / size.z - 1.0) + top.z) * nz) / size.y
+                m.corner(f, vec3(p.x * sx, p.y, p.z * sz + top.z * t), vec3(nx, ny, nz))
+            }
+        }
+        m.skin(f, steps.to_u32(), steps.to_u32())
+    }
+}
+
+/// A round bar along y, `lift` above the middle.
+priv fn Mesh.rod(mut m: Mesh, f: Fit, top: f32, bottom: f32, len: f32, open: bool, lift: f32, n: u32) {
+    let slope = (bottom - top) / len
+    for row in 0..2u32 {
+        let (r, y) = if row == 0 { (bottom, lift - len * 0.5) } else { (top, lift + len * 0.5) }
+        for i in 0..=n {
+            let (s, c) = (i.to_f32() / n.to_f32() * TAU).sin_cos()
+            m.corner(f, vec3(s * r, y, c * r), vec3(s, slope, c))
+        }
+    }
+    m.skin(f, n + 1, 2)
+    if open { return }
+    for row in 0..2u32 {
+        let (r, y, up): (f32, f32, f32) = if row == 0 { (bottom, lift - len * 0.5, -1.0) } else { (top, lift + len * 0.5, 1.0) }
+        if r < 0.002 { continue }
+        let first = m.corners.len().to_u32()
+        for i in 0..n {
+            let (s, c) = (i.to_f32() / n.to_f32() * TAU).sin_cos()
+            m.corner(f, vec3(s * r, y, c * r), vec3(0.0, up, 0.0))
+        }
+        for i in 1..n - 1 { m.facet(first, first + i, first + i + 1, f) }
+    }
+}
+
+/// A piece of a ball: from and to are angles around y and down from the top.
+priv fn Mesh.ball(mut m: Mesh, f: Fit, r: f32, around: (f32, f32), down: (f32, f32), y: f32, cols: u32, rows: u32) {
+    for j in 0..=rows {
+        let (st, ct) = (down.0 + (down.1 - down.0) * j.to_f32() / rows.to_f32()).sin_cos()
+        for i in 0..=cols {
+            let (sp, cp) = (around.0 + (around.1 - around.0) * i.to_f32() / cols.to_f32()).sin_cos()
+            let n = vec3(-cp * st, ct, sp * st)
+            m.corner(f, vec3(n.x * r, n.y * r + y, n.z * r), n)
+        }
+    }
+    m.skin(f, cols + 1, rows + 1)
+}
+
+/// Adds one line of a table.
+priv fn Mesh.add_part(mut m: Mesh, shape: str, f: Fit, a: Vec<f32>, level: u64) {
+    let round: u32 = match level { 0 => 18, 1 => 9, _ => 6 }
+    let rows: u32 = match level { 0 => 11, 1 => 6, _ => 4 }
+    let full: (f32, f32) = (0.0, TAU)
+    let whole: (f32, f32) = (0.0, PI)
+    match shape {
+        "box" => m.box(f, vec3(a[0], a[1], a[2]), a[3], vec3(a[0], a[2], 0.0), level == 0),
+        "wedge" => m.box(f, vec3(a[0], a[1], a[2]), 0.009f32.min(a[3] * 0.3).min(a[4] * 0.3).min(a[0] * 0.2).min(a[1] * 0.2).min(a[2] * 0.2), vec3(a[3], a[4], a[5]), level == 0),
+        "rod" => m.rod(f, a[0], a[1], a[2], a[3] > 0.5, 0.0, if a[0].max(a[1]) < 0.02 { std.num.min(round, 10) } else { round }),
+        "ball" => m.ball(f, a[0], full, whole, 0.0, round, rows),
+        "shell" => {
+            let from_ = to_radians(a[4] - a[1] * 0.5)
+            m.ball(f, a[0], (from_, from_ + to_radians(a[1])), (to_radians(a[2]), to_radians(a[3])), 0.0, std.num.max((round.to_f32() * a[1] / 240.0).to_u32(), 3), std.num.max(rows / 2, 2))
+        },
+        _ => {
+            m.rod(f, a[0], a[1], a[2], true, -a[2] * 0.5, round)
+            m.ball(f, a[0], full, (0.0, PI * 0.5), 0.0, round, rows / 2)
+            m.ball(f, a[1], full, (PI * 0.5, PI), -a[2], round, rows / 2)
+        },
+    }
+}
+
+/// The largest side of a part, to leave out what can't be seen from afar.
+priv fn part_size(shape: str, a: Vec<f32>) -> f32 {
+    match shape { "box" | "wedge" => a[0].max(a[1]).max(a[2]), "rod" => (a[0].max(a[1]) * 2.0).max(a[2]), "limb" => a[2], _ => a[0] * 2.0 }
+}
+
+priv fn empty_bone() -> Bone { Bone { levels: [Mesh {} for _ in 0..LEVELS] } }
+
+priv fn Bone.add(mut b: Bone, words: Vec<str>, tones: Tones, mut finishes: Vec<Finish>) {
+    let n: Vec<f32> = [std.num.parse_f32(w) ?? 0.0 for w in words.slice(3, words.len())]
+    let skin: Skin = match words[1] {
+        "skin" => .Skin, "cloth" => .Cloth, "plate" => .Plate, "metal" => .Metal, "glass" => .Glass, "glow" => .Glow, "hood" => .Hood, _ => .Gloss,
+    }
+    let finish = Finish { color: tones.named(words[2]), skin }
+    let f = Fit { turn: turn_xyz(vec3(n[3], n[4], n[5])), at: vec3(n[0], n[1], n[2]), scale: vec3(n[6], n[7], n[8]), finish: finishes.len().to_u32() }
+    finishes.push(finish)
+    let sizes = n.slice(9, n.len())
+    let size = part_size(words[0], sizes)
+    for level in 0..LEVELS {
+        if level == 2 && size < 0.045 && skin != .Glow { continue }
+        if level == 1 && size < 0.012 { continue }
+        b.levels[level].add_part(words[0], f, sizes, level)
+    }
+}
+
+const BONES: [str; 15] = ["head", "torso", "hips", "upper0", "lower0", "pad0", "thigh0", "shin0", "foot0", "upper1", "lower1", "pad1", "thigh1", "shin1", "foot1"]
+const PEOPLE: [str; 5] = ["striker", "warden", "optic", "spark", "ghost"]
+
+/// A weapon with the points the hands and the shot need.
+pub struct Gun { pub name: str, pub bone: Bone, pub fore: Vec3, pub mag: Vec3, pub muzzle: f32, pub butt: f32 }
+
+pub struct Person { pub style: u64, pub wide: f32, pub bones: Vec<Bone>, pub guns: Vec<Gun>, pub finishes: Vec<Finish>, pub cloak: Vec3 }
+
+/// Builds an operator in its color, with every weapon in its hands' reach.
+pub fn Person.build(style: u64, rgb: [u8; 3]) -> Person {
+    let tones = Tones.of(rgb)
+    let finishes: Vec<Finish> = []
+    let p = Person { style, wide: 1.0, bones: [empty_bone() for _ in 0..BONES.len()], guns: [], finishes: [], cloak: tones.named("cloth") }
+    let mine = false
+    let bone: u64 = 0
+    for raw in FILM_PEOPLE.lines() {
+        let words = words_of(raw)
+        if words.is_empty() { continue }
+        if words[0] == "@" {
+            mine = words[1] == PEOPLE[style]
+            if mine { p.wide = std.num.parse_f32(words[2]) ?? 1.0 }
+        } else if !mine { continue } else if words[0] == "=" {
+            for i in 0..BONES.len() { if BONES[i] == words[1] { bone = i } }
+        } else { p.bones[bone].add(words, tones, mut finishes) }
+    }
+    for raw in FILM_GUNS.lines() {
+        let words = words_of(raw)
+        if words.is_empty() || words[0] == "=" { continue }
+        if words[0] == "@" {
+            let n: Vec<f32> = [std.num.parse_f32(w) ?? 0.0 for w in words.slice(2, words.len())]
+            p.guns.push(Gun { name: words[1].clone(), bone: empty_bone(), fore: vec3(n[0], n[1], n[2]), mag: vec3(n[3], n[4], n[5]), muzzle: n[6], butt: n[7] })
+        } else {
+            let last = p.guns.len() - 1
+            p.guns[last].bone.add(words, tones, mut finishes)
+        }
+    }
+    // The cloak's cloth is the last finish.
+    finishes.push(Finish { color: p.cloak, skin: .Hood })
+    p.finishes = move finishes
+    p
+}
+
+pub fn words_of(line: str) -> Vec<str> { [w.clone() for w in line.trim().split(" ") if !w.is_empty()] }
+
+pub fn Person.gun(p: Person, name: str) -> view Gun from { p } {
+    for i in 0..p.guns.len() { if p.guns[i].name == name { return p.guns[i] } }
+    p.guns[0]
+}

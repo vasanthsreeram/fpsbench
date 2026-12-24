@@ -61,6 +61,7 @@ pub const HELP: str = """
 
     USAGE:
       fpsbench [match|range|exam|bench|probe-vision] [OPTIONS]
+      fpsbench film REPLAY.json --out-file VIDEO.mp4        (more with: fpsbench film --help)
 
     OPTIONS:
       --duration <secs>        Match duration in seconds (default: 300)

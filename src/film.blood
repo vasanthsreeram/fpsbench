@@ -1,0 +1,375 @@
+namespace fpsbench
+
+// `fpsbench film`: turns a saved replay into a video.
+
+const FILM_HELP: str = """
+    fpsbench film - turns a replay.json into a video
+
+    USAGE:
+      fpsbench film REPLAY.json --out-file VIDEO.mp4 [OPTIONS]
+
+    OPTIONS:
+      --view <kind>            auto | player (its own eyes) | follow (over its shoulder) | top (default: auto)
+      --from <secs> --to <secs>  Only this part of the match
+      --film-width <px>        Default: 1920
+      --film-height <px>       Default: 1080
+      --film-fps <n>           Default: 60
+      --still <secs>           Save one picture of this moment as PNG in place of a video
+      --no-video               Draw every picture but save nothing, to measure the speed
+
+    """
+
+priv struct FilmConfig {
+    replay: str = ""
+    out: str = "film.mp4"
+    view_: FilmView = .Auto
+    from_: f32 = 0.0
+    to: f32 = 1000000.0
+    w: u64 = 1920
+    h: u64 = 1080
+    fps: f32 = 60.0
+    still: Option<f32> = .None
+    no_video: bool = false
+}
+
+priv fn FilmConfig.parse(args: Vec<str>) -> FilmConfig fails { UsageError } {
+    let c = FilmConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if !key.starts_with("-") {
+            c.replay = key
+            continue
+        }
+        if key == "--no-video" {
+            c.no_video = true
+            continue
+        }
+        if i >= args.len() { fail UsageError { why: "missing value for $key" } }
+        let v = args[i].clone()
+        i += 1
+        match key {
+            "--out-file" => c.out = v,
+            "--from" => c.from_ = number(key, v)?.max(0.0),
+            "--to" => c.to = number(key, v)?,
+            // The encoder and the glow want sizes that divide by 16 and 4.
+            "--film-width" => c.w = std.num.max(whole(key, v, 7680)? / 16 * 16, 320),
+            "--film-height" => c.h = std.num.max(whole(key, v, 4320)? / 4 * 4, 180),
+            "--film-fps" => c.fps = number(key, v)?.clamp(1.0, 240.0),
+            "--still" => c.still = .Some(number(key, v)?),
+            "--view" => c.view_ = match v { "auto" => .Auto, "player" => .Player, "follow" => .Follow, "top" => .Top, _ => fail UsageError { why: "invalid --view: $v" } },
+            _ => fail UsageError { why: "unknown argument: $key" },
+        }
+    }
+    if c.replay.is_empty() { fail UsageError { why: "no replay given" } }
+    c
+}
+
+pub fn film_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if args.contains("--help") || args.contains("-h") || args.len() < 2 {
+        let _ = try std.sys.Stdio.write_out(FILM_HELP)
+        return 0
+    }
+    try {
+        let cfg = FilmConfig.parse(args.slice(1, args.len()))?
+        make_film(cfg)?
+        0
+    } catch {
+        UsageError { why } => {
+            std.sys.Stdio.eprintln("error: $why")
+            2
+        },
+        BadReplay { why } => {
+            std.sys.Stdio.eprintln("fatal: this replay can't be read: $why")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("fatal: $path: $kind")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("fatal: the replay isn't JSON")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("fatal: the built-in font can't be read")
+            1
+        },
+    }
+}
+
+/// Everything that stays the same for all pictures.
+pub struct Set { replay: FilmReplay, world: World, people: Vec<Person>, desk: Desk }
+
+priv fn make_film(cfg: FilmConfig) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { BadReplay, std.sys.IoError, std.json.Bad, image.Error, std.Malformed } {
+    let started = std.perf.now_ns()
+    let replay = FilmReplay.read(std.sys.Fs.read(cfg.replay)?)?
+    let font = Font.load()?
+    let people = std.tasks.par_map_dynamic(replay.cast, 1) { c => Person.build(c.style, c.color) }
+    let world = World.build(FilmMap { boxes: replay.map.boxes.clone(), ..replay.map }, font)
+    let desk = Desk.load(replay.cast, font)
+    let set = Set { replay, world, people, desk }
+    let ready = secs_since(started)
+
+    if cfg.still is .Some(t) {
+        // A little run-up, so that legs and camera are where the film has them.
+        let takes = set.replay.plan(cfg.view_, (t - 3.0).max(0.0), t + 0.001, 60.0, cfg.w, cfg.h)
+        let studio = Studio.new(cfg.w, cfg.h)
+        set.shoot(mut studio, takes[takes.len() - 1])
+        let pixels: Vec<u8> = Vec.with_capacity(cfg.w * cfg.h * 4)
+        for p in studio.px { for b in [(p & 255).to_u8(), ((p >> 8) & 255).to_u8(), ((p >> 16) & 255).to_u8(), 255] { pixels.push(b) } }
+        save(cfg.out, image.png_encode(image.Image { w: cfg.w.to_u32(), h: cfg.h.to_u32(), pixels })?)?
+        return
+    }
+    let takes = set.replay.plan(cfg.view_, cfg.from_, cfg.to.min(set.replay.length), cfg.fps, cfg.w, cfg.h)
+    if takes.is_empty() { fail BadReplay { why: "nothing happens in this part" } }
+    std.sys.Stdio.write_out("Set built in ${fixed64(ready, 1)}s. Drawing ${takes.len()} pictures of ${cfg.w}x${cfg.h}\n")?
+    let drawing = std.perf.now_ns()
+    let encoder = start_encoder(cfg)?
+    let end = film_all(cfg, set, takes, mut encoder)
+    let problems: Vec<str> = []
+    encoder.drain_with { move e => if encoder_problem(move e) is .Some(why) { problems.push(why) } }
+    let took = secs_since(drawing)
+    for why in problems {
+        std.sys.Stdio.eprintln("ffmpeg: $why")
+        fail std.sys.IoError { path: cfg.out.clone(), kind: .Invalid }
+    }
+    if end is .Err(e) { fail e.clone() }
+    let speed = takes.len().to_f64() / took
+    let what = if cfg.no_video { "without saving" } else { cfg.out.clone() }
+    std.sys.Stdio.write_out("${takes.len()} pictures in ${fixed64(took, 1)}s: ${fixed64(speed, 1)} a second, ${fixed64(speed / cfg.fps.to_f64(), 2)} times as fast as the film plays ($what)\n")?
+}
+
+priv fn secs_since(t: u64) -> f64 { (std.perf.now_ns() - t).to_f64() / 1000000000.0 }
+
+/// Waits until the video is written. Answers what went wrong, if anything did.
+priv fn encoder_problem(move e: std.sys.PipeChild) -> Option<str> needs { std.sys.Process } {
+    match (try std.sys.PipeChild.close(move e)) {
+        .Ok(done) => if done.status is .Code(code) && code == 0 { .None } else { .Some("${exit_text(done.status)} ${done.stderr}") },
+        .Err(e) => .Some("$e"),
+    }
+}
+
+/// Starts ffmpeg, which takes the raw pictures from its input. There is none when nothing is saved.
+priv fn start_encoder(cfg: FilmConfig) -> Vec<std.sys.PipeChild> needs { std.sys.Process } fails { std.sys.IoError } {
+    if cfg.no_video { return Vec.new_linear() }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-s", "${cfg.w}x${cfg.h}", "-r", "${cfg.fps}", "-i", "-"]
+    let rate = (cfg.w * cfg.h).to_f64() * cfg.fps.to_f64().sqrt() * 1.15
+    let how: Vec<str> = match std.os.target() {
+        .MacOs => ["-c:v", "h264_videotoolbox", "-b:v", "${rate.to_u64()}", "-profile:v", "high"],
+        _ => ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"],
+    }
+    for a in how { cmd.args.push(a.clone()) }
+    for a in ["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", cfg.out.clone()] { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_stdin(cmd)?
+    let out: Vec<std.sys.PipeChild> = Vec.new_linear()
+    out.push_linear(move child)
+    out
+}
+
+/// A finished picture and its number.
+priv struct Print { index: u64, bytes: Vec<u8> }
+
+/// Every core draws whole pictures, and this thread hands them to the encoder in order.
+priv fn film_all(cfg: FilmConfig, set: Set, takes: Vec<Take>, mut encoder: Vec<std.sys.PipeChild>) -> Result<(), std.sys.IoError> needs { std.sys.Process, std.tasks.Tasks } {
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let blank: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Print> = std.sync.Channel.unbounded()
+    // A picture's number is only taken with an empty sheet in hand, so the oldest one always gets finished.
+    for _ in 0..workers * 2 + 2 { let _ = blank.send(Vec.zeroed_u8(cfg.w * cfg.h * 3 / 2)) }
+    let result: Result<(), std.sys.IoError> = scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers { crew.push_linear(fork { draw_takes(cfg, set, takes, next, blank, done) }) }
+        let end = try hand_over(takes.len(), blank, done, mut encoder)
+        std.sync.Channel.close(blank)
+        crew.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        end
+    }
+    std.sync.Channel.release(move blank)
+    std.sync.Channel.release(move done)
+    if result is .Err(e) { return .Err(e.clone()) }
+    .Ok(())
+}
+
+priv fn draw_takes(cfg: FilmConfig, set: Set, takes: Vec<Take>, next: std.sync.Atomic<u64>, blank: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<Print>) {
+    let studio = Studio.new(cfg.w, cfg.h)
+    while true {
+        let bytes = blank.recv() catch { _ => return }
+        let index = next.fetch_add(1, .Relaxed)
+        if index >= takes.len() { return }
+        set.shoot(mut studio, takes[index])
+        studio.to_nv12(mut bytes)
+        let _ = done.send(Print { index, bytes })
+    }
+}
+
+priv fn hand_over(count: u64, blank: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<Print>, mut encoder: Vec<std.sys.PipeChild>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let early: Map<u64, Vec<u8>> = Map.new()
+    for want in 0..count {
+        while !early.contains(want) {
+            let p = done.recv() catch { _ => return }
+            early.insert(p.index, move p.bytes)
+        }
+        let .Some(bytes) = early.remove(want) else { return }
+        for e in mut encoder { std.sys.PipeChild.write_all(mut e, bytes)? }
+        let _ = blank.send(move bytes)
+    }
+}
+
+/// Draws one picture of the film, with its display.
+pub fn Set.shoot(set: Set, mut studio: Studio, t: Take) {
+    let scene = set.scene(t)
+    studio.draw(set.world, set.people, scene)
+    studio.display(set.desk, set.replay, t)
+}
+
+/// Where the shots leave a gun.
+priv fn muzzle_of(p: Person, b: Body) -> Vec3 {
+    let gun: view Gun = p.guns[b.gun]
+    b.pose.gun.apply(vec3(0.0, if gun.name == "KNIFE" { 0.0 } else { BORE }, gun.muzzle))
+}
+
+/// Everyone and everything that moves at a moment.
+priv fn Set.scene(set: Set, t: Take) -> Scene {
+    let r: view FilmReplay = set.replay
+    let bodies: Vec<Body> = []
+    let rings: Vec<Ring> = []
+    let sparks: Vec<Spark> = []
+    let flashes: Vec<Spark> = []
+    for i in 0..t.actors.len() {
+        let a = t.actors[i]
+        let own = t.own && i == t.focus
+        let pose = if own { set.people[i].own_view(a, Place { at: t.cam.eye, turn: Turn { x: t.cam.right.scale(-0.42), y: t.cam.up.scale(0.42), z: t.cam.forward.scale(0.42) } }, t.time) } else if r.range { set.people[i].on_hinge(a, t.time) } else { set.people[i].pose(a, t.time) }
+        // On the range the targets are only there when they stand.
+        let hidden = if r.range && !own { i == 0 || a.dead > 0.22 } else { a.dead > 1.85 }
+        bodies.push(Body { person: i, pose, gun: a.gun, at: a.at, own, hidden })
+        let c = linear_rgb(r.cast[i].color)
+        if a.alive && !own && !r.range { rings.push(Ring { at: a.at, radius: if t.top { 0.8 } else { 0.43 }, width: if t.top { 0.2 } else { 0.05 }, color: c.scale(0.9) }) }
+        // Coming back: a ring that opens.
+        if a.alive && !own && !r.range && a.back < 0.6 && t.time > 0.7 { rings.push(Ring { at: a.at, radius: 0.3 + 1.5 * (1.0 - (1.0 - a.back / 0.6) * (1.0 - a.back / 0.6)), width: 0.06, color: c.scale(2.0 * (1.0 - a.back / 0.6)) }) }
+    }
+    for n in 0..r.bullets.len() {
+        let b = r.bullets[n]
+        let age = t.time - b.time
+        if age < 0.0 || age > 0.6 { continue }
+        let own = t.own && b.shooter == t.focus
+        let c = linear_rgb(r.cast[b.shooter].color)
+        let from_ = muzzle_of(set.people[b.shooter], bodies[b.shooter])
+        let hit = false
+        for i in 0..t.actors.len() { if i != b.shooter && t.actors[i].at.dist_xz(b.to) < 0.75 && b.to.y < t.actors[i].at.y + 2.0 { hit = true } }
+        if age < 0.05 && !bodies[b.shooter].hidden {
+            sparks.push(Spark { from_, to: from_, size: if own { 0.075 } else { 0.42 }, color: vec3(5.0, 3.6, 1.9), star: 1.0 + grain(n.to_i32(), 1, 91) })
+            flashes.push(Spark { from_, to: from_, size: 5.0, color: vec3(2.6, 1.7, 0.85).scale(1.0 - age / 0.06) })
+        }
+        let start = if own { from_.lerp(b.to, (2.5 / from_.dist(b.to).max(0.1)).min(0.5)) } else { from_ }
+        push_bullet(mut sparks, start, b.to, age, c)
+        push_sparks(mut sparks, n.to_i32(), b.to, start.sub(b.to).normalized(), age, if hit { c.lerp(vec3(1.0, 0.8, 0.5), 0.4) } else { vec3(1.0, 0.62, 0.26) }, if hit { 16 } else { 9 })
+    }
+    for n in 0..r.kills.len() {
+        let k = r.kills[n]
+        let age = t.time - k.time
+        if age < 0.0 || age > 0.9 { continue }
+        let at = t.actors[k.victim].at
+        let c = linear_rgb(r.cast[k.killer].color)
+        if age < 0.7 && !r.range { rings.push(Ring { at, radius: 0.2 + 2.2 * (1.0 - (1.0 - age / 0.7) * (1.0 - age / 0.7) * (1.0 - age / 0.7)), width: 0.09, color: c.scale(2.2 * (1.0 - age / 0.7)) }) }
+        push_burst(mut sparks, n.to_i32() + 5000, at.add(vec3(0.0, if k.headshot { 1.55 } else { 1.1 }, 0.0)), age, c)
+    }
+    Scene { cam: t.cam, bodies, sparks, rings, flashes, fog: if t.top { 0.0 } else { 0.0048 } }
+}
+
+/// The bright head of a bullet flies out, and a thin line in the shooter's color fades behind it.
+priv fn push_bullet(mut out: Vec<Spark>, from_: Vec3, to: Vec3, age: f32, c: Vec3) {
+    let len = from_.dist(to).max(0.01)
+    let at = (1.2 + age * 240.0).min(len)
+    let head = from_.lerp(to, at / len)
+    if age < len / 240.0 + 0.02 { out.push(Spark { from_: from_.lerp(to, (at - 2.4).max(0.0) / len), to: head, size: 0.045, color: vec3(5.0, 4.0, 2.8) }) }
+    if age < 0.25 { out.push(Spark { from_, to: head, size: 0.03, color: c.scale(2.4).add(vec3(0.25, 0.25, 0.25)).scale(0.9 - age * 3.6) }) }
+}
+
+/// Sparks where a bullet lands. Their way is worked out from their number, so every picture agrees.
+priv fn push_sparks(mut out: Vec<Spark>, n: i32, at: Vec3, back: Vec3, age: f32, c: Vec3, count: i32) {
+    for i in 0..count {
+        let life = 0.2 + grain(n, i, 92) * 0.32
+        if age >= life { continue }
+        let v = vec3(grain(n, i, 93) - 0.5, grain(n, i, 94) * 0.7, grain(n, i, 95) - 0.5).scale(4.6).add(back.scale(1.5 + grain(n, i, 96) * 2.0))
+        push_dot(mut out, at, v, age, life, c.scale(4.0))
+    }
+}
+
+priv fn push_burst(mut out: Vec<Spark>, n: i32, at: Vec3, age: f32, c: Vec3) {
+    for i in 0..40i32 {
+        let life = 0.4 + grain(n, i, 92) * 0.5
+        if age >= life { continue }
+        let v = vec3(grain(n, i, 93) - 0.5, grain(n, i, 94) * 0.9, grain(n, i, 95) - 0.5).normalized().scale(1.5 + grain(n, i, 96) * 5.0)
+        push_dot(mut out, at, v, age, life, if i % 3 == 0 { vec3(4.0, 3.4, 2.4) } else { c.scale(4.5) })
+    }
+}
+
+/// A spark as a short line along its way.
+priv fn push_dot(mut out: Vec<Spark>, at: Vec3, v: Vec3, age: f32, life: f32, c: Vec3) {
+    let p = spark_at(at, v, age)
+    out.push(Spark { from_: spark_at(at, v, (age - 0.014).max(0.0)), to: p, size: 0.014, color: c.scale(1.0 - age / life) })
+}
+
+priv fn spark_at(at: Vec3, v: Vec3, t: f32) -> Vec3 { vec3(at.x + v.x * t, (at.y + v.y * t - 5.5 * t * t).max(0.03), at.z + v.z * t) }
+
+/// A target of the practice range: it swings up when it's called and down when it's done.
+priv fn Person.on_hinge(p: Person, a: Actor, time: f32) -> Pose {
+    let pose = p.pose(Actor { dead: -1.0, alive: true, ..a }, time)
+    let down = if a.alive { (1.0 - a.back / 0.16).max(0.0) } else { (a.dead / 0.2).min(1.0) }
+    if down <= 0.0 { return pose }
+    let angle = down * down * 1.5
+    let (s, c) = angle.sin_cos()
+    let f = forward_of(a.yaw)
+    // Turns around the line between its feet, away from the shooter.
+    let side = vec3(f.z, 0.0, -f.x)
+    for b in mut pose.bones { b = tip(b, a.at, side, s, c) }
+    pose.gun = tip(pose.gun, a.at, side, s, c)
+    pose
+}
+
+priv fn forward_of(yaw: f32) -> Vec3 {
+    let (s, c) = yaw.sin_cos()
+    vec3(s, 0.0, c)
+}
+
+/// Turns a place backwards around a line through `foot`.
+priv fn tip(p: Place, foot: Vec3, side: Vec3, s: f32, c: f32) -> Place {
+    let t = Turn { x: around(p.turn.x, side, s, c), y: around(p.turn.y, side, s, c), z: around(p.turn.z, side, s, c) }
+    Place { at: foot.add(around(p.at.sub(foot), side, s, c)), turn: t }
+}
+
+priv fn around(v: Vec3, axis: Vec3, s: f32, c: f32) -> Vec3 { v.scale(c).add(axis.cross(v).scale(-s)).add(axis.scale(axis.dot(v) * (1.0 - c))) }
+
+/// Turns the picture into what video wants: brightness for every pixel, and color for every four.
+@overflow(wrap)
+priv fn Studio.to_nv12(s: Studio, mut out: Vec<u8>) {
+    let (w, h) = (s.w, s.h)
+    for y in 0..h {
+        for g in 0..w / 8 {
+            let i = y * w + g * 8
+            let p = std.simd.u32x8.load_slice(s.px, i)
+            let low = std.simd.u32x8.splat(255)
+            let v = ((p & low) * std.simd.u32x8.splat(11966) + ((p >> std.simd.u32x8.splat(8)) & low) * std.simd.u32x8.splat(40254) + ((p >> std.simd.u32x8.splat(16)) & low) * std.simd.u32x8.splat(4064) + std.simd.u32x8.splat(1081344)) >> std.simd.u32x8.splat(16)
+            let a = std.simd.u32x8.to_array(v)
+            out.put_u64_le(i, a[0].to_u64() | a[1].to_u64() << 8 | a[2].to_u64() << 16 | a[3].to_u64() << 24 | a[4].to_u64() << 32 | a[5].to_u64() << 40 | a[6].to_u64() << 48 | a[7].to_u64() << 56)
+        }
+    }
+    let base = w * h
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let i = y * 2 * w + x * 2
+            let (a, b, c, d) = (s.px[i], s.px[i + 1], s.px[i + w], s.px[i + w + 1])
+            let rb = (a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff)
+            let g = (((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255)).to_i32()
+            let r = (rb & 0xffff).to_i32()
+            let bl = (rb >> 16).to_i32()
+            let u = (-6596 * r - 22189 * g + 28784 * bl + 33685504) >> 18
+            let v = (28784 * r - 26145 * g - 2639 * bl + 33685504) >> 18
+            out.put_u16_le(base + y * w + x * 2, (u & 255).to_u16() | ((v & 255).to_u16() << 8))
+        }
+    }
+}

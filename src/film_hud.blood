@@ -1,0 +1,391 @@
+namespace fpsbench
+
+// The film's display: names, health, kills and the calls of the practice range.
+
+const PANEL: [u8; 3] = [13, 16, 21]
+const PAPER: [u8; 3] = [243, 246, 250]
+const FADED: [u8; 3] = [160, 170, 184]
+const GOOD: [u8; 3] = [74, 222, 128]
+const BAD: [u8; 3] = [255, 92, 84]
+
+/// What the display needs besides the scene.
+pub struct Desk { pub font: Font, pub faces: Vec<Vec<u32>> }
+
+const FACE_N: u64 = 128
+
+/// Loads the small pictures of the operators. A missing one is left out.
+pub fn Desk.load(cast: Vec<Cast>, font: Font) -> Desk needs { std.sys.Fs } {
+    let faces: Vec<Vec<u32>> = []
+    for c in cast { faces.push(small_face(c.portrait)) }
+    Desk { font: font.clone(), faces }
+}
+
+priv fn small_face(path: str) -> Vec<u32> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("..") { return [] }
+    let raw = std.sys.Fs.read(if path.starts_with("/") { path[1..] } else { path[0..] }) ?? []
+    let picture = try { image.decode(raw, image.Caps.default())? } catch { _ => return [] }
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    let k = picture.pixels.len() / (w * h)
+    let side = std.num.min(w, h)
+    // Each small pixel is the average of the big ones below it.
+    let n = std.num.max(side / FACE_N, 1)
+    let out: Vec<u32> = []
+    for y in 0..FACE_N {
+        for x in 0..FACE_N {
+            let sum: [u64; 3] = [0; 3]
+            for dy in 0..n {
+                for dx in 0..n {
+                    let i = (std.num.min(y * side / FACE_N + dy, h - 1) * w + std.num.min((w - side) / 2 + x * side / FACE_N + dx, w - 1)) * k
+                    for c in 0..3u64 { sum[c] += picture.pixels[i + c].to_u64() }
+                }
+            }
+            out.push((sum[0] / (n * n)).to_u32() | (sum[1] / (n * n)).to_u32() << 8 | (sum[2] / (n * n)).to_u32() << 16)
+        }
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn Studio.ink(mut s: Studio, i: u64, c: [u8; 3], alpha: f32) {
+    let a = (alpha * 256.0).to_u32()
+    let keep = 256 - a
+    let p = s.px[i]
+    let r = ((p & 255) * keep + c[0].to_u32() * a) >> 8
+    let g = (((p >> 8) & 255) * keep + c[1].to_u32() * a) >> 8
+    let b = (((p >> 16) & 255) * keep + c[2].to_u32() * a) >> 8
+    s.px[i] = r | g << 8 | b << 16
+}
+
+/// Distance to a rectangle with round corners. Inside is negative.
+@inline
+priv fn round_edge(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let qx = (px - x - w * 0.5).abs() - w * 0.5 + r
+    let qy = (py - y - h * 0.5).abs() - h * 0.5 + r
+    let (ox, oy) = (qx.max(0.0), qy.max(0.0))
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+pub fn Studio.panel(mut s: Studio, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 3], alpha: f32) {
+    if alpha <= 0.003 || w <= 0.0 { return }
+    for py in y.max(0.0).to_u64()..std.num.min((y + h).max(0.0).ceil().to_u64(), s.h) {
+        for px in x.max(0.0).to_u64()..std.num.min((x + w).max(0.0).ceil().to_u64(), s.w) {
+            let k = cover(round_edge(px.to_f32() + 0.5, py.to_f32() + 0.5, x, y, w, h, r.min(h * 0.5).min(w * 0.5)))
+            if k > 0.0 { s.ink(py * s.w + px, c, alpha * k) }
+        }
+    }
+}
+
+/// Writes a text from the start of its baseline and answers where it ends.
+pub fn Studio.write(mut s: Studio, f: Font, x: f32, y: f32, size: f32, text: str, c: [u8; 3], alpha: f32 = 1.0, bold: u64 = 0) -> f32 {
+    let k = FONT_SIZE / size
+    let left = x
+    let above = (FONT_SIZE + FONT_PAD) / k
+    for ch in text.chars() {
+        let g = f.glyph(ch, bold)
+        let gx = left - (FONT_PAD + 1.0) / k
+        let gy = y - above
+        for py in gy.max(0.0).to_u64()..std.num.min((gy + FONT_CELL.to_f32() / k).max(0.0).ceil().to_u64(), s.h) {
+            for px in gx.max(0.0).to_u64()..std.num.min((gx + g[2] / k).max(0.0).ceil().to_u64(), s.w) {
+                let d = f.edge(g, (px.to_f32() + 0.5 - gx) * k - 0.5, (py.to_f32() + 0.5 - gy) * k - 0.5) / k + 0.5
+                if d > 0.0 { s.ink(py * s.w + px, c, d.min(1.0) * alpha) }
+            }
+        }
+        left += g[3] / k
+    }
+    left
+}
+
+priv fn Studio.write_mid(mut s: Studio, f: Font, x: f32, y: f32, size: f32, text: str, c: [u8; 3], alpha: f32 = 1.0, bold: u64 = 0) {
+    let _ = s.write(f, x - f.width(text, size, bold) * 0.5, y, size, text, c, alpha, bold)
+}
+
+priv fn Studio.write_end(mut s: Studio, f: Font, x: f32, y: f32, size: f32, text: str, c: [u8; 3], alpha: f32 = 1.0, bold: u64 = 0) {
+    let _ = s.write(f, x - f.width(text, size, bold), y, size, text, c, alpha, bold)
+}
+
+/// An operator's picture with round corners, dark when dead.
+priv fn Studio.portrait(mut s: Studio, face: Vec<u32>, x: f32, y: f32, size: f32, alive: bool, frame: [u8; 3]) {
+    s.panel(x - 2.0, y - 2.0, size + 4.0, size + 4.0, size * 0.18 + 2.0, frame, if alive { 0.95 } else { 0.3 })
+    if face.is_empty() { return }
+    let k = FACE_N.to_f32() / size
+    for py in y.max(0.0).to_u64()..std.num.min((y + size).to_u64(), s.h) {
+        for px in x.max(0.0).to_u64()..std.num.min((x + size).to_u64(), s.w) {
+            let a = cover(round_edge(px.to_f32() + 0.5, py.to_f32() + 0.5, x, y, size, size, size * 0.18))
+            if a <= 0.0 { continue }
+            // The average of four places in the pixel keeps it calm.
+            let sum: [u32; 3] = [0; 3]
+            for o in [(0.25f32, 0.25f32), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                let u = std.num.min(((px.to_f32() + o.0 - x).max(0.0) * k).to_u64(), FACE_N - 1)
+                let v = std.num.min(((py.to_f32() + o.1 - y).max(0.0) * k).to_u64(), FACE_N - 1)
+                let p = face[v * FACE_N + u]
+                sum[0] += p & 255
+                sum[1] += (p >> 8) & 255
+                sum[2] += (p >> 16) & 255
+            }
+            let c: [u8; 3] = [(sum[0] / 4).to_u8(), (sum[1] / 4).to_u8(), (sum[2] / 4).to_u8()]
+            if !alive {
+                let g = ((c[0].to_u32() + c[1].to_u32() + c[2].to_u32()) / 8).to_u8()
+                c = [g, g, g]
+            }
+            s.ink(py * s.w + px, c, a)
+        }
+    }
+}
+
+priv fn Studio.health(mut s: Studio, x: f32, y: f32, w: f32, h: f32, hp: f32, c: [u8; 3]) {
+    s.panel(x, y, w, h, h * 0.5, [70, 78, 92], 0.8)
+    if hp > 0.5 { s.panel(x, y, (w * hp / 100.0).max(h), h, h * 0.5, c, 1.0) }
+}
+
+/// A light version of a color, for text on dark ground.
+priv fn bright(c: [u8; 3]) -> [u8; 3] { [(c[0].to_u32() * 3 / 4 + 63).to_u8(), (c[1].to_u32() * 3 / 4 + 63).to_u8(), (c[2].to_u32() * 3 / 4 + 63).to_u8()] }
+
+priv fn counted(n: u32, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn clock_of(t: f32) -> str { "${t.max(0.0).to_u32() / 60}:${pad2(t.max(0.0).to_u32() % 60)}" }
+
+/// Draws the whole display over a finished picture.
+pub fn Studio.display(mut s: Studio, d: Desk, r: FilmReplay, t: Take) {
+    let u = s.h.to_f32() / 1080.0
+    if r.range {
+        s.range_display(d, r, t, u)
+        return
+    }
+    s.name_tags(d.font, r, t, u)
+    s.score_board(d, r, t, u)
+    s.kill_feed(d.font, r, t, u)
+    if t.top { return }
+    if t.own { s.crosshair(u, [255, 255, 255]) }
+    s.focus_card(d, r, t, u)
+}
+
+priv fn Studio.crosshair(mut s: Studio, u: f32, c: [u8; 3]) {
+    let (cx, cy) = (s.w.to_f32() * 0.5, s.h.to_f32() * 0.5)
+    for grow in [1.0f32, 0.0] {
+        let (ink, a): ([u8; 3], f32) = if grow > 0.0 { ([0, 0, 0], 0.55) } else { (c, 1.0) }
+        let (gap, len, wide) = (6.0 * u - grow, 13.0 * u + grow * 2.0, 2.6 * u + grow * 2.0)
+        s.panel(cx - gap - len, cy - wide * 0.5, len, wide, 1.0, ink, a)
+        s.panel(cx + gap, cy - wide * 0.5, len, wide, 1.0, ink, a)
+        s.panel(cx - wide * 0.5, cy - gap - len, wide, len, 1.0, ink, a)
+        s.panel(cx - wide * 0.5, cy + gap, wide, len, 1.0, ink, a)
+        s.panel(cx - 1.6 * u - grow, cy - 1.6 * u - grow, 3.2 * u + grow * 2.0, 3.2 * u + grow * 2.0, 9.0, ink, a)
+    }
+}
+
+/// Names above the heads of everyone in view.
+priv fn Studio.name_tags(mut s: Studio, f: Font, r: FilmReplay, t: Take, u: f32) {
+    for id in 0..t.actors.len() {
+        let a = t.actors[id]
+        if !a.alive || (id == t.focus && !t.top) { continue }
+        let at = a.at.add(vec3(0.0, mix(2.0, 1.55, a.motion.crouch), 0.0))
+        let p = t.cam.see(at)
+        if p.z < 0.6 || (!t.top && first_wall(r.map, t.cam.eye, at, 0.0) < 1.0) { continue }
+        let x = s.w.to_f32() * 0.5 + p.x / p.z * t.cam.focal
+        let y = s.h.to_f32() * 0.5 - p.y / p.z * t.cam.focal - (if t.top { 26.0 * u } else { 0.0 })
+        let size = (if t.top { 20.0 } else { (24.0 - p.z * 0.22).clamp(15.0, 22.0) }) * u
+        let name = r.cast[id].name
+        let w = f.width(name, size, 1) + 18.0 * u
+        s.panel(x - w * 0.5, y - size * 1.9, w, size * 1.85, 7.0 * u, PANEL, 0.66)
+        s.write_mid(f, x, y - size * 0.72, size, name, bright(r.cast[id].color), 1.0, 1)
+        s.health(x - w * 0.5 + 8.0 * u, y - size * 0.42, w - 16.0 * u, 3.5 * u, a.hp, r.cast[id].color)
+    }
+}
+
+priv fn Studio.score_board(mut s: Studio, d: Desk, r: FilmReplay, t: Take, u: f32) {
+    let order: Vec<u64> = [i for i in 0..t.actors.len()]
+    order.sort_by { a, b => (t.actors[b].kills * 100 + 99 - std.num.min(t.actors[b].deaths, 99)).cmp(t.actors[a].kills * 100 + 99 - std.num.min(t.actors[a].deaths, 99)) }
+    let (x, w, row) = (28.0 * u, 330.0 * u, 62.0 * u)
+    let y = 28.0 * u
+    s.panel(x, y, w, 46.0 * u, 12.0 * u, PANEL, 0.8)
+    let _ = s.write(d.font, x + 16.0 * u, y + 31.0 * u, 23.0 * u, "fpsbench", PAPER, 1.0, 1)
+    s.write_end(d.font, x + w - 16.0 * u, y + 31.0 * u, 23.0 * u, clock_of(r.length - t.time), PAPER, 1.0, 1)
+    y += 54.0 * u
+    for id in order {
+        let a = t.actors[id]
+        let c = r.cast[id].color
+        s.panel(x, y, w, row - 6.0 * u, 11.0 * u, PANEL, if id == t.focus { 0.88 } else { 0.66 })
+        if id == t.focus { s.panel(x, y, 5.0 * u, row - 6.0 * u, 2.0 * u, c, 1.0) }
+        s.portrait(d.faces[id], x + 14.0 * u, y + 8.0 * u, 40.0 * u, a.alive, c)
+        let tx = x + 66.0 * u
+        let ink = if a.alive { bright(c) } else { FADED }
+        let _ = s.write(d.font, tx, y + 25.0 * u, 19.0 * u, r.cast[id].name, ink, 1.0, 1)
+        let model = r.cast[id].model
+        let _ = s.write(d.font, tx, y + 45.0 * u, 16.0 * u, model, if model == "bot" { FADED } else { PAPER })
+        s.write_end(d.font, x + w - 16.0 * u, y + 37.0 * u, 27.0 * u, "${a.kills}", if a.alive { PAPER } else { FADED }, 1.0, 1)
+        y += row
+    }
+}
+
+priv fn Studio.kill_feed(mut s: Studio, f: Font, r: FilmReplay, t: Take, u: f32) {
+    let y = 28.0 * u
+    let right = s.w.to_f32() - 28.0 * u
+    for i in 0..r.kills.len() {
+        let k = r.kills[r.kills.len() - 1 - i]
+        let age = t.time - k.time
+        if age < 0.0 || age > 4.5 { continue }
+        let show = (age * 9.0).min((4.5 - age) * 3.0).clamp(0.0, 1.0)
+        // It makes room first and appears then.
+        let there = ((show - 0.5) * 2.0).max(0.0)
+        let (a, b) = (r.cast[k.killer].name.clone(), r.cast[k.victim].name.clone())
+        let how = if k.headshot { "headshot" } else { "shot" }
+        let size = 20.0 * u
+        let w = f.width(a, size, 1) + f.width(b, size, 1) + f.width(how, size * 0.85, 0) + 52.0 * u
+        let x = right - w + (1.0 - (age * 8.0).min(1.0)) * 30.0 * u
+        s.panel(x, y, w, 40.0 * u, 10.0 * u, PANEL, (if k.killer == t.focus { 0.9 } else { 0.7 }) * there)
+        if k.killer == t.focus { s.panel(x + w - 4.0 * u, y + 7.0 * u, 4.0 * u, 26.0 * u, 2.0 * u, r.cast[k.killer].color, there) }
+        let at = s.write(f, x + 16.0 * u, y + 27.0 * u, size, a, bright(r.cast[k.killer].color), there, 1)
+        at = s.write(f, at + 10.0 * u, y + 26.5 * u, size * 0.85, how, if k.headshot { [255, 214, 102] } else { FADED }, there)
+        let _ = s.write(f, at + 10.0 * u, y + 27.0 * u, size, b, bright(r.cast[k.victim].color), there, 1)
+        y += 47.0 * u * show.min(1.0)
+        if y > 260.0 * u { break }
+    }
+}
+
+/// Who the film follows, at the bottom.
+priv fn Studio.focus_card(mut s: Studio, d: Desk, r: FilmReplay, t: Take, u: f32) {
+    let a = t.actors[t.focus]
+    let c = r.cast[t.focus]
+    let model = if c.model == "bot" { "built-in bot" } else { c.model }
+    let w = (d.font.width(model, 34.0 * u, 1) + 150.0 * u).max(430.0 * u)
+    let (x, y, h) = (28.0 * u, s.h.to_f32() - 28.0 * u - 122.0 * u, 122.0 * u)
+    s.panel(x, y, w + 120.0 * u, h, 16.0 * u, PANEL, 0.8)
+    s.portrait(d.faces[t.focus], x + 16.0 * u, y + 16.0 * u, 90.0 * u, a.alive, c.color)
+    let tx = x + 126.0 * u
+    let _ = s.write(d.font, tx, y + 47.0 * u, 34.0 * u, model, PAPER, 1.0, 1)
+    let _ = s.write(d.font, tx, y + 74.0 * u, 19.0 * u, "${c.name}  ·  ${counted(a.kills, "kill")}  ·  ${counted(a.deaths, "death")}", bright(c.color))
+    s.health(tx, y + 91.0 * u, w - 150.0 * u, 11.0 * u, if a.alive { a.hp } else { 0.0 }, if a.hp > 35.0 { c.color } else { BAD })
+    let ax = x + w + 100.0 * u
+    s.write_end(d.font, ax, y + 66.0 * u, 48.0 * u, if a.alive { "${a.ammo}" } else { "-" }, if a.ammo < 6 { BAD } else { PAPER }, 1.0, 1)
+    s.write_end(d.font, ax, y + 92.0 * u, 17.0 * u, if a.reload > 0.0 { "RELOADING" } else { GUN_NAMES[a.gun] }, FADED)
+    // A kill of the followed player, in the middle.
+    for k in r.kills {
+        let age = t.time - k.time
+        if k.killer != t.focus || age < 0.0 || age > 1.3 { continue }
+        let show = (age * 14.0).min((1.3 - age) * 4.0).clamp(0.0, 1.0)
+        let text = r.cast[k.victim].name
+        let size = 30.0 * u
+        let how = if k.headshot { "Headshot" } else { "Eliminated" }
+        let tw = d.font.width(how, size, 0) + d.font.width(text, size, 1) + 14.0 * u
+        let (mx, my) = (s.w.to_f32() * 0.5 - tw * 0.5, 176.0 * u)
+        s.panel(mx - 22.0 * u, my - 38.0 * u, tw + 44.0 * u, 56.0 * u, 14.0 * u, PANEL, 0.78 * show)
+        let at = s.write(d.font, mx, my, size, how, if k.headshot { [255, 214, 102] } else { PAPER }, show)
+        let _ = s.write(d.font, at + 14.0 * u, my, size, text, bright(r.cast[k.victim].color), show, 1)
+        break
+    }
+}
+
+/// The name of an operator's color, for calling a target.
+pub fn color_name(c: [u8; 3]) -> str {
+    let t = Tones.of(c)
+    if t.sat < 0.12 { return "GRAY" }
+    let h = t.hue * 360.0
+    if h < 9.0 || h >= 330.0 { "RED" } else if h < 45.0 { "ORANGE" } else if h < 70.0 { "YELLOW" } else if h < 165.0 { "GREEN" } else if h < 200.0 { "CYAN" } else if h < 250.0 { "BLUE" } else { "PURPLE" }
+}
+
+priv fn Studio.range_display(mut s: Studio, d: Desk, r: FilmReplay, t: Take, u: f32) {
+    let f: view Font = d.font
+    let now: Option<u64> = .None
+    let hits: u32 = 0
+    let shots: u32 = 0
+    for i in 0..r.calls.len() {
+        let c: view FilmCall = r.calls[i]
+        if c.start <= t.time { now = .Some(i) }
+        if c.shot <= t.time {
+            shots += 1
+            if c.hit { hits += 1 }
+        }
+    }
+    s.crosshair(u, [255, 255, 255])
+    let (mid, w, h) = (s.w.to_f32() * 0.5, s.w.to_f32(), s.h.to_f32())
+
+    // Who is shooting, and how well.
+    let name = r.player
+    let pw = (f.width(name, 36.0 * u, 1) + 48.0 * u).max(300.0 * u)
+    s.panel(28.0 * u, 28.0 * u, pw, 104.0 * u, 16.0 * u, PANEL, 0.8)
+    let _ = s.write(f, 52.0 * u, 60.0 * u, 18.0 * u, "PRACTICE RANGE", FADED)
+    let _ = s.write(f, 52.0 * u, 107.0 * u, 36.0 * u, name, PAPER, 1.0, 1)
+    s.panel(w - 28.0 * u - 310.0 * u, 28.0 * u, 310.0 * u, 104.0 * u, 16.0 * u, PANEL, 0.8)
+    let sx = w - 28.0 * u - 286.0 * u
+    let _ = s.write(f, sx, 60.0 * u, 18.0 * u, "HITS", FADED)
+    let at = s.write(f, sx, 110.0 * u, 46.0 * u, "$hits", GOOD, 1.0, 1)
+    let _ = s.write(f, at + 8.0 * u, 110.0 * u, 28.0 * u, "/ $shots", FADED, 1.0, 1)
+    if shots > 0 { s.write_end(f, w - 52.0 * u, 110.0 * u, 34.0 * u, "${hits * 100 / shots}%", PAPER, 1.0, 1) }
+
+    // One mark for every call.
+    let n = r.calls.len().to_f32()
+    if n > 0.0 {
+        let step = ((w - 200.0 * u) / n).min(34.0 * u)
+        let x0 = mid - step * n * 0.5
+        s.panel(x0 - 16.0 * u, h - 62.0 * u, step * n + 32.0 * u, 36.0 * u, 12.0 * u, PANEL, 0.72)
+        for i in 0..r.calls.len() {
+            let c: view FilmCall = r.calls[i]
+            let done = c.shot <= t.time
+            let live = now == .Some(i) && !done
+            let ink: [u8; 3] = if done { if c.hit { GOOD } else { BAD } } else if live { PAPER } else { [84, 94, 110] }
+            let size: f32 = (if live { 16.0 } else { 12.0 }) * u
+            s.panel(x0 + step * (i.to_f32() + 0.5) - size * 0.5, h - 44.0 * u - size * 0.5, size, size, size * 0.5, ink, if done || live { 1.0 } else { 0.8 })
+        }
+    }
+    let .Some(i) = now else { return }
+    let c: view FilmCall = r.calls[i]
+    let color = r.cast[c.target].color
+    let age = t.time - c.start
+    let after = t.time - c.shot
+    let next = if i + 1 < r.calls.len() { r.calls[i + 1].start } else { r.length }
+    let show = (age * 10.0).min((next - t.time) * 8.0).clamp(0.0, 1.0)
+
+    // The call
+    let called = r.cast[c.target].name.clone()
+    for p in PEOPLE { if std.text.ascii_lower_str(called) == p { called = color_name(color) } }
+    let call = "SHOOT $called"
+    let cw = f.width(call, 62.0 * u, 1)
+    let pop = 1.0 + 0.12 * (1.0 - (age * 7.0).min(1.0))
+    s.panel(mid - cw * 0.5 - 34.0 * u, 30.0 * u, cw + 68.0 * u, 128.0 * u, 20.0 * u, PANEL, 0.82 * show)
+    s.panel(mid - cw * 0.5 - 34.0 * u, 30.0 * u, 10.0 * u, 128.0 * u, 4.0 * u, color, show)
+    s.write_mid(f, mid, 97.0 * u, 62.0 * u * pop, call, bright(color), show, 1)
+    let drill = match c.drill { "standing" => "Standing targets", "walking" => "Walking targets", "running" => "Running targets", "zigzag" => "Zigzag targets", _ => c.drill.clone() }
+    s.write_mid(f, mid, 138.0 * u, 25.0 * u, drill, PAPER, show)
+
+    // Corners around the target, until the shot
+    let a = t.actors[c.target]
+    if a.alive && after < 0.0 {
+        let (low, high) = (t.cam.see(a.at), t.cam.see(a.at.add(vec3(0.0, 1.9, 0.0))))
+        if low.z > 0.5 && high.z > 0.5 {
+            let (x, y0, y1) = (mid + low.x / low.z * t.cam.focal, h * 0.5 - high.y / high.z * t.cam.focal, h * 0.5 - low.y / low.z * t.cam.focal)
+            let half = (y1 - y0) * 0.36 + (1.0 - (age * 5.0).min(1.0)) * 40.0 * u
+            let (y2, len, wide) = (y0 - 6.0 * u, 13.0 * u, 3.0 * u)
+            for side in [-1.0f32, 1.0] {
+                let edge = x + side * half - wide * 0.5
+                let from_ = if side < 0.0 { edge } else { edge - len + wide }
+                for y in [y2, y1 + 6.0 * u] {
+                    s.panel(from_, y, len, wide, 1.0, bright(color), show)
+                    s.panel(edge, if y == y2 { y } else { y - len + wide }, wide, len, 1.0, bright(color), show)
+                }
+            }
+        }
+    }
+
+    // The time the model takes to answer, beside the gun so that it hides no target
+    let aside = w * 0.27
+    if t.time >= c.look && after < 0.0 {
+        let part = ((t.time - c.look) / (c.shot - c.look).max(0.01)).clamp(0.0, 1.0)
+        let (bw, by) = (330.0 * u, h * 0.78)
+        s.panel(aside - bw * 0.5 - 12.0 * u, by - 32.0 * u, bw + 24.0 * u, 58.0 * u, 12.0 * u, PANEL, 0.72)
+        let _ = s.write(f, aside - bw * 0.5, by - 8.0 * u, 18.0 * u, "THINKING", FADED, 1.0, 1)
+        s.write_end(f, aside + bw * 0.5, by - 8.0 * u, 18.0 * u, "${((t.time - c.look) * 1000.0).to_u32()} ms", PAPER, 1.0, 1)
+        s.panel(aside - bw * 0.5, by + 4.0 * u, bw, 9.0 * u, 5.0 * u, [70, 78, 92], 0.9)
+        s.panel(aside - bw * 0.5, by + 4.0 * u, (bw * part).max(9.0 * u), 9.0 * u, 5.0 * u, color, 1.0)
+    }
+    if after >= 0.0 {
+        let k = (after * 16.0).min(1.0) * show
+        let word = if c.hit { "HIT" } else if c.hit_id.is_some() { "WRONG TARGET" } else { "MISS" }
+        let ink = if c.hit { GOOD } else { BAD }
+        let y = h * 0.78 + 14.0 * u
+        let detail = "${fixed(c.error_deg, 1)} degrees off  ·  ${c.latency_ms.to_u32()} ms"
+        let bw = f.width(word, 54.0 * u, 1).max(f.width(detail, 21.0 * u, 0)) + 60.0 * u
+        s.panel(aside - bw * 0.5, y - 58.0 * u, bw, 104.0 * u, 16.0 * u, PANEL, 0.8 * k)
+        s.write_mid(f, aside, y, 54.0 * u * (1.0 + 0.25 * (1.0 - (after * 9.0).min(1.0))), word, ink, k, 1)
+        s.write_mid(f, aside, y + 31.0 * u, 21.0 * u, detail, PAPER, k)
+    }
+}

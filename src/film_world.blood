@@ -1,0 +1,410 @@
+namespace fpsbench
+
+// The film's arena: flat rectangles whose light is worked out once, before the first picture.
+
+@derive(Copy, Eq)
+pub enum Stuff { Wall, Crate, Energy, Trim, Platform }
+
+@derive(Copy)
+pub struct FilmBox { pub lo: Vec3, pub hi: Vec3, pub color: Vec3, pub stuff: Stuff }
+
+pub struct FilmMap {
+    pub width: f32
+    pub depth: f32
+    /// The match arena, whose zones and signs are known. The practice range has none.
+    pub arena: bool
+    pub boxes: Vec<FilmBox>
+}
+
+@derive(Copy, Eq)
+pub enum Cover { Plain, Glow, Concrete, Crate, Energy, Facade, Floor }
+
+/// One rectangle. `axis` is the direction it faces along (0 is x, 1 is up, 2 is z), and u and v run along it.
+@derive(Copy)
+pub struct Face {
+    pub axis: u32
+    pub front: bool
+    pub plane: f32
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+    pub cover: Cover
+    pub color: Vec3
+    /// Its light: where it starts, how many points it has each way, and how many of them a meter.
+    pub light: u64 = 0
+    pub nu: u32 = 2
+    pub nv: u32 = 2
+    pub ku: f32 = 0.0
+    pub kv: f32 = 0.0
+}
+
+@inline
+pub fn Face.normal(f: Face) -> Vec3 {
+    let s: f32 = if f.front { 1.0 } else { -1.0 }
+    match f.axis { 0 => vec3(s, 0.0, 0.0), 1 => vec3(0.0, s, 0.0), _ => vec3(0.0, 0.0, s) }
+}
+
+@inline
+pub fn Face.point(f: Face, u: f32, v: f32) -> Vec3 {
+    match f.axis { 0 => vec3(f.plane, v, u), 1 => vec3(u, f.plane, v), _ => vec3(u, v, f.plane) }
+}
+
+pub struct World {
+    pub map: FilmMap
+    pub faces: Vec<Face>
+    /// Red, green and blue light, and how much of the sun gets there.
+    pub light: Vec<f32>
+    /// Concrete, crate, energy crate, house front and floor.
+    pub paint: Vec<Texture>
+    pub sky: Vec<f32>
+}
+
+/// Towards the sun, late in the afternoon.
+const SUN: Vec3 = Vec3 { x: -0.495_168, y: 0.669_934, z: 0.553_424 }
+const SUN_LIGHT: Vec3 = Vec3 { x: 1.22, y: 0.9, z: 0.56 }
+/// How strongly glowing paint shines.
+const GLOW: f32 = 3.2
+
+/// Whether anything solid is on the way.
+priv fn blocked(boxes: [FilmBox], from_: Vec3, dir: Vec3, far: f32) -> bool {
+    let inv = vec3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
+    for b in boxes { if through(b, from_, inv, far) > 0.0 { return true } }
+    false
+}
+
+/// How long the way through a box is.
+@inline
+pub fn through(b: FilmBox, o: Vec3, inv: Vec3, far: f32) -> f32 {
+    let (x0, x1) = ((b.lo.x - o.x) * inv.x, (b.hi.x - o.x) * inv.x)
+    let (y0, y1) = ((b.lo.y - o.y) * inv.y, (b.hi.y - o.y) * inv.y)
+    let (z0, z1) = ((b.lo.z - o.z) * inv.z, (b.hi.z - o.z) * inv.z)
+    let near = x0.min(x1).max(y0.min(y1)).max(z0.min(z1)).max(0.0)
+    x0.max(x1).min(y0.max(y1)).min(z0.max(z1)).min(far) - near
+}
+
+/// A light that doesn't move: the glow of the big crates.
+@derive(Copy)
+priv struct Lamp { at: Vec3, color: Vec3 }
+
+const LAMP_REACH: f32 = 13.0
+
+@inline
+pub fn lamp_strength(d: f32, reach: f32) -> f32 {
+    let end = (1.0 - (d / reach) * (d / reach) * (d / reach) * (d / reach)).max(0.0)
+    end * end / (d * d).max(0.35)
+}
+
+/// What light comes from the open sky in a direction.
+pub fn sky_light(d: Vec3) -> Vec3 {
+    if d.y < 0.0 { return vec3(0.3, 0.27, 0.24) }
+    let up = d.y
+    let c = vec3(0.86, 0.72, 0.58).lerp(vec3(0.42, 0.58, 0.76), std.f32.smoothstep(0.0, 0.22, up))
+    c.lerp(vec3(0.16, 0.3, 0.52), std.f32.smoothstep(0.15, 0.85, up))
+}
+
+const SKY_SIZE: u64 = 1024
+/// How far the sky's picture reaches: it is flat, seen from below, and squeezed at the horizon.
+const SKY_REACH: f32 = 2.9
+
+/// The sky with its clouds as a flat picture, four numbers a pixel.
+priv fn sky_picture() -> Vec<f32> needs { std.tasks.Tasks } {
+    let px: Vec<f32> = Vec.filled(SKY_SIZE * SKY_SIZE * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut px, SKY_SIZE * 4) { y, mut row =>
+        for x in 0..SKY_SIZE {
+            let a = (x.to_f32() / (SKY_SIZE - 1).to_f32() * 2.0 - 1.0) * SKY_REACH
+            let b = (y.to_f32() / (SKY_SIZE - 1).to_f32() * 2.0 - 1.0) * SKY_REACH
+            // Undoes p = d.xz / (d.y + 0.35).
+            let r2 = a * a + b * b
+            let up = ((r2 * r2 * 0.1225 - (1.0 + r2) * (r2 * 0.1225 - 1.0)).max(0.0).sqrt() - r2 * 0.35) / (1.0 + r2)
+            let d = vec3(a * (up + 0.35), up, b * (up + 0.35))
+            let c = sky_light(vec3(d.x, up.max(0.0), d.z))
+            let (px2, pz2) = (d.x / (up.max(0.0) + 0.18) * 1.5 + 40.0, d.z / (up.max(0.0) + 0.18) * 1.5 + 40.0)
+            let puff = std.f32.smoothstep(0.46, 0.82, clouds(px2 + 3.1, pz2 + 3.1, 4096, 71, 6)) * std.f32.smoothstep(0.02, 0.22, up)
+            c = c.lerp(vec3(1.05, 0.97, 0.88), puff * 0.72)
+            let s = d.dot(SUN).max(0.0)
+            let s4 = s * s * s * s
+            c = c.add(vec3(1.0, 0.75, 0.45).scale(s4 * s4 * s4 * 0.25))
+            row[x * 4] = c.x
+            row[x * 4 + 1] = c.y
+            row[x * 4 + 2] = c.z
+        }
+    }
+    px
+}
+
+/// The film's color of the sky, with the sun in it.
+@inline
+pub fn World.sky_at(w: World, d: Vec3) -> simd<f32, 4> {
+    let k = 1.0 / (d.y.max(-0.02) + 0.35)
+    let half = (SKY_SIZE - 1).to_f32() * 0.5
+    let x = (d.x * k / SKY_REACH + 1.0) * half
+    let y = (d.z * k / SKY_REACH + 1.0) * half
+    let c = lookup4(w.sky, 0, SKY_SIZE.to_u32(), SKY_SIZE.to_u32(), x, y)
+    let s = d.dot(SUN)
+    if s < 0.99 { return c }
+    let glare = ((s - 0.99) * 100.0).min(1.0)
+    let g2 = glare * glare
+    let g8 = g2 * g2 * g2 * g2
+    c + std.simd.f32x4.from_array([1.0, 0.85, 0.6, 0.0]) * std.simd.f32x4.splat(g2 * 0.35 + g8 * g8 * g8 * g8 * 14.0)
+}
+
+/// Mixes the four points around a place in a grid of points with four numbers each.
+@inline
+@overflow(wrap)
+pub fn lookup4(data: Vec<f32>, start: u64, nu: u32, nv: u32, x: f32, y: f32) -> simd<f32, 4> {
+    let cx = x.max(0.0).min((nu - 1).to_f32() - 0.001)
+    let cy = y.max(0.0).min((nv - 1).to_f32() - 0.001)
+    let (ix, iy) = (cx.to_u32(), cy.to_u32())
+    let tx = std.simd.f32x4.splat(cx - ix.to_f32())
+    let ty = std.simd.f32x4.splat(cy - iy.to_f32())
+    let at = start + (iy * nu + ix).to_u64() * 4
+    let below = at + nu.to_u64() * 4
+    let a = std.simd.f32x4.load_slice(data, at)
+    let b = std.simd.f32x4.load_slice(data, at + 4)
+    let c = std.simd.f32x4.load_slice(data, below)
+    let d = std.simd.f32x4.load_slice(data, below + 4)
+    let top = a + (b - a) * tx
+    let low = c + (d - c) * tx
+    top + (low - top) * ty
+}
+
+priv fn push_box_faces(mut out: Vec<Face>, lo: Vec3, hi: Vec3, cover: Cover, color: Vec3, grow: f32) {
+    let g = vec3(grow, 0.0, grow)
+    let a = lo.sub(g)
+    let b = hi.add(g)
+    for front in [false, true] {
+        out.push(Face { axis: 0, front, plane: if front { b.x } else { a.x }, u0: a.z, v0: a.y, u1: b.z, v1: b.y, cover, color })
+        out.push(Face { axis: 2, front, plane: if front { b.z } else { a.z }, u0: a.x, v0: a.y, u1: b.x, v1: b.y, cover, color })
+        if front || a.y > 0.05 { out.push(Face { axis: 1, front, plane: if front { b.y } else { a.y }, u0: a.x, v0: a.z, u1: b.x, v1: b.z, cover, color }) }
+    }
+}
+
+/// Every rectangle of the arena, with the paint and trim that make it look built.
+priv fn map_faces(map: FilmMap) -> Vec<Face> {
+    let out: Vec<Face> = []
+    let plain = linear_rgb([214, 210, 202])
+    for b in map.boxes {
+        let (lo, hi) = (b.lo, b.hi)
+        let size = hi.sub(lo)
+        let mid = lo.lerp(hi, 0.5)
+        let zone = zone_tint(map, mid.x.clamp(2.0, map.width - 2.0), mid.z)
+        let glow = vec3(to_linear(zone.x), to_linear(zone.y), to_linear(zone.z))
+        match b.stuff {
+            .Crate => push_box_faces(mut out, lo, hi, .Crate, vec3(1.0, 1.0, 1.0), 0.0),
+            .Energy => push_box_faces(mut out, lo, hi, .Energy, glow, 0.0),
+            .Trim => {
+                push_box_faces(mut out, lo, hi, .Plain, linear_rgb([58, 63, 73]), 0.0)
+                let along = size.x > size.z
+                let y = mid.y
+                let strip = if along { (vec3(lo.x + 0.15, y - 0.05, lo.z - 0.02), vec3(hi.x - 0.15, y + 0.05, hi.z + 0.02)) } else { (vec3(lo.x - 0.02, y - 0.05, lo.z + 0.15), vec3(hi.x + 0.02, y + 0.05, hi.z - 0.15)) }
+                push_box_faces(mut out, strip.0, strip.1, .Glow, b.color, 0.0)
+                if size.y > 0.55 {
+                    let low = if along { (vec3(lo.x + 0.3, lo.y - 0.02, mid.z - 0.08), vec3(hi.x - 0.3, lo.y + 0.01, mid.z + 0.08)) } else { (vec3(mid.x - 0.08, lo.y - 0.02, lo.z + 0.3), vec3(mid.x + 0.08, lo.y + 0.01, hi.z - 0.3)) }
+                    push_box_faces(mut out, low.0, low.1, .Glow, b.color, 0.0)
+                }
+            },
+            .Wall | .Platform => {
+                push_box_faces(mut out, lo, hi, .Concrete, plain.lerp(b.color, if b.stuff == .Platform { 0.5 } else { 0.24 }), 0.0)
+                if size.y > 2.0 && b.stuff == .Wall {
+                    push_box_faces(mut out, vec3(lo.x, lo.y, lo.z), vec3(hi.x, lo.y + 0.24, hi.z), .Plain, linear_rgb([92, 96, 104]), 0.03)
+                    push_box_faces(mut out, vec3(lo.x, hi.y - 0.12, lo.z), vec3(hi.x, hi.y + 0.02, hi.z), .Plain, linear_rgb([94, 98, 108]), 0.05)
+                    push_box_faces(mut out, vec3(lo.x, hi.y - 0.62, lo.z), vec3(hi.x, hi.y - 0.42, hi.z), .Plain, glow.lerp(linear_rgb([141, 144, 151]), 0.25), 0.008)
+                } else if b.stuff == .Platform && map.arena { push_box_faces(mut out, vec3(lo.x, hi.y - 0.09, lo.z), vec3(hi.x, hi.y - 0.05, hi.z), .Glow, glow.scale(0.8), 0.012) }
+            },
+        }
+    }
+    // The floor in pieces, so that they share the work of its light.
+    let (nx, nz) = ((map.width / 12.0).ceil().max(1.0), (map.depth / 12.0).ceil().max(1.0))
+    for i in 0..nx.to_u32() {
+        for j in 0..nz.to_u32() {
+            out.push(Face { axis: 1, front: true, plane: 0.0, u0: map.width * i.to_f32() / nx, v0: map.depth * j.to_f32() / nz, u1: map.width * (i + 1).to_f32() / nx, v1: map.depth * (j + 1).to_f32() / nz, cover: .Floor, color: vec3(1.0, 1.0, 1.0) })
+        }
+    }
+    out
+}
+
+/// What lies beyond the walls: a plain and a ring of low houses.
+priv fn city_faces(map: FilmMap) -> Vec<Face> {
+    let out: Vec<Face> = []
+    let c = vec3(map.width * 0.5, 0.0, map.depth * 0.5)
+    out.push(Face { axis: 1, front: true, plane: -0.06, u0: c.x - 420.0, v0: c.z - 420.0, u1: c.x + 420.0, v1: c.z + 420.0, cover: .Plain, color: linear_rgb([117, 112, 106]) })
+    let r = Rng.new(99)
+    for i in 0..90u32 {
+        let (s, k) = (i.to_f32() / 90.0 * TAU + r.unit() * 0.05).sin_cos()
+        let far = 64.0 + r.unit() * 90.0
+        let w = 7.0 + r.unit() * 13.0
+        let h = 3.0 + r.unit() * r.unit() * (if far > 95.0 { 34.0 } else { 11.0 })
+        let at = vec3(c.x + k * far * 1.1, 0.0, c.z + s * far)
+        let l = 0.2 + r.unit() * 0.17
+        let color = vec3(l * 1.12, l, l * 0.86)
+        push_box_faces(mut out, vec3(at.x - w * 0.5, 0.0, at.z - w * 0.5), vec3(at.x + w * 0.5, h, at.z + w * 0.5), .Facade, color, 0.0)
+        if r.unit() < 0.5 { push_box_faces(mut out, vec3(at.x - w * 0.25, h, at.z - w * 0.2), vec3(at.x + w * 0.17, h + 1.0 + r.unit() * 2.5, at.z + w * 0.2), .Plain, color, 0.0) }
+    }
+    out
+}
+
+/// Points a meter for the sun's edges, and for the soft light.
+const FINE: f32 = 14.0
+const COARSE: f32 = 2.5
+const RAYS: u32 = 72
+
+pub fn World.build(move map: FilmMap, font: Font) -> World needs { std.tasks.Tasks } {
+    let faces = map_faces(map)
+    let near = faces.len()
+    for f in city_faces(map) { faces.push(f) }
+    let start: u64 = 0
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if i < near && f.cover != .Glow {
+            f.nu = ((f.u1 - f.u0) * FINE).ceil().clamp(1.0, 900.0).to_u32() + 1
+            f.nv = ((f.v1 - f.v0) * FINE).ceil().clamp(1.0, 900.0).to_u32() + 1
+        }
+        f.ku = (f.nu - 1).to_f32() / (f.u1 - f.u0).max(0.0001)
+        f.kv = (f.nv - 1).to_f32() / (f.v1 - f.v0).max(0.0001)
+        f.light = start
+        start += f.nu.to_u64() * f.nv.to_u64() * 4
+        faces[i] = f
+    }
+    let lamps: Vec<Lamp> = []
+    for b in map.boxes {
+        if b.stuff != .Energy { continue }
+        let mid = b.lo.lerp(b.hi, 0.5)
+        let zone = zone_tint(map, mid.x, mid.z)
+        lamps.push(Lamp { at: vec3(mid.x, b.hi.y + 0.9, mid.z), color: vec3(to_linear(zone.x), to_linear(zone.y), to_linear(zone.z)).scale(3.4) })
+    }
+    let baked = std.tasks.par_map_dynamic(faces, 1) { f => bake(map.boxes, lamps, f) }
+    let light: Vec<f32> = Vec.with_capacity(start)
+    for part in baked { for x in part { light.push(x) } }
+    let paint: Vec<Texture> = [Texture.paint(m, map, font) for m in [Motif.Concrete, .Crate, .Energy, .Facade, .Floor]]
+    World { map, faces, light, paint, sky: sky_picture() }
+}
+
+/// The light on every point of a rectangle.
+priv fn bake(boxes: Vec<FilmBox>, lamps: Vec<Lamp>, f: Face) -> Vec<f32> {
+    let n = f.normal()
+    let facing = n.dot(SUN).max(0.0)
+    if f.nu == 2 && f.nv == 2 {
+        // Far away or glowing: one light for all of it.
+        let all = SUN_LIGHT.scale(facing).add(vec3(0.46, 0.45, 0.46).scale(0.7 + 0.3 * n.y))
+        let out: Vec<f32> = []
+        for _ in 0..4u64 { for x in [all.x, all.y, all.z, 1.0] { out.push(x) } }
+        return out
+    }
+    let cu = ((f.u1 - f.u0) * COARSE).ceil().clamp(1.0, 300.0).to_u32() + 1
+    let cv = ((f.v1 - f.v0) * COARSE).ceil().clamp(1.0, 300.0).to_u32() + 1
+    let soft: Vec<f32> = Vec.with_capacity(cu.to_u64() * cv.to_u64() * 4)
+    for j in 0..cv {
+        for i in 0..cu {
+            let p = f.inside(i.to_f32() / (cu - 1).to_f32(), j.to_f32() / (cv - 1).to_f32(), 0.06)
+            let c = gather(boxes, p.add(n.scale(0.02)), n, grain(i.to_i32(), j.to_i32(), 81))
+            for x in [c.x, c.y, c.z, 0.0] { soft.push(x) }
+        }
+    }
+    let smooth_soft = blur_grid(soft, cu, cv)
+    let out: Vec<f32> = Vec.with_capacity(f.nu.to_u64() * f.nv.to_u64() * 4)
+    let far = 90.0f32
+    // Two directions across the sunlight, for its soft edge.
+    let side = SUN.cross(vec3(0.0, 1.0, 0.0)).normalized()
+    let up = side.cross(SUN)
+    for j in 0..f.nv {
+        for i in 0..f.nu {
+            let (s, t) = (i.to_f32() / (f.nu - 1).to_f32(), j.to_f32() / (f.nv - 1).to_f32())
+            let p = f.inside(s, t, 0.012).add(n.scale(0.012))
+            let c = lookup4(smooth_soft, 0, cu, cv, s * (cu - 1).to_f32(), t * (cv - 1).to_f32())
+            let sun: f32 = 0.0
+            if facing > 0.0 {
+                let spin = grain(i.to_i32(), j.to_i32(), 82)
+                for k in 0..12u32 {
+                    let r = ((k.to_f32() + 0.5) / 12.0).sqrt() * 0.011
+                    let (a, b) = ((k.to_f32() * 2.39996) + spin * 0.6).sin_cos()
+                    if !blocked(boxes, p, SUN.add(side.scale(a * r)).add(up.scale(b * r)), far) { sun += 1.0 / 12.0 }
+                }
+            }
+            let e = SUN_LIGHT.scale(facing * sun).add(vec3(std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(c, 1), std.simd.f32x4.lane(c, 2)))
+            for l in lamps {
+                let to = l.at.sub(p)
+                let d = to.length()
+                let k = to.dot(n) / d.max(0.01)
+                if d > LAMP_REACH || k <= 0.0 { continue }
+                let dir = to.scale(1.0 / d)
+                // Its own crate doesn't stand in its way.
+                if d > 1.6 && blocked(boxes, p, dir, d - 1.3) { continue }
+                e = e.add(l.color.scale(k * lamp_strength(d, LAMP_REACH)))
+            }
+            for x in [e.x, e.y, e.z, sun * facing] { out.push(x) }
+        }
+    }
+    out
+}
+
+/// A place on a rectangle, from 0 to 1 each way, kept a little away from the edges.
+priv fn Face.inside(f: Face, s: f32, t: f32, edge: f32) -> Vec3 {
+    let (du, dv) = (edge.min((f.u1 - f.u0) * 0.3), edge.min((f.v1 - f.v0) * 0.3))
+    f.point(mix(f.u0 + du, f.u1 - du, s), mix(f.v0 + dv, f.v1 - dv, t))
+}
+
+/// The light from everywhere but the sun and the lamps: the sky, and what the walls throw back.
+priv fn gather(boxes: Vec<FilmBox>, p: Vec3, n: Vec3, spin: f32) -> Vec3 {
+    let side = if n.y.abs() > 0.5 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+    let other = n.cross(side)
+    let sum = ZERO
+    for i in 0..RAYS {
+        let r = ((i.to_f32() + 0.5) / RAYS.to_f32()).sqrt()
+        let (s, c) = ((i.to_f32() * 0.618034 + spin) * TAU).sin_cos()
+        let dir = side.scale(c * r).add(other.scale(s * r)).add(n.scale((1.0 - r * r).max(0.0).sqrt()))
+        sum = sum.add(light_from(boxes, p, dir))
+    }
+    sum.scale(1.0 / RAYS.to_f32())
+}
+
+priv fn light_from(boxes: Vec<FilmBox>, p: Vec3, dir: Vec3) -> Vec3 {
+    let inv = vec3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
+    let near = 200.0f32
+    let hit = boxes.len()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let (x, y, z) = (((b.lo.x - p.x) * inv.x).min((b.hi.x - p.x) * inv.x), ((b.lo.y - p.y) * inv.y).min((b.hi.y - p.y) * inv.y), ((b.lo.z - p.z) * inv.z).min((b.hi.z - p.z) * inv.z))
+        let t = x.max(y).max(z)
+        if t > 0.0 && t < near && through(b, p, inv, 200.0) > 0.0 {
+            near = t
+            hit = i
+        }
+    }
+    let ground = if dir.y < -0.0001 { -p.y / dir.y } else { 1000.0 }
+    // A little less blue than the sky looks, or the shadows would be.
+    if hit == boxes.len() && ground > 150.0 { return sky_light(dir).lerp(vec3(0.74, 0.72, 0.7), 0.6) }
+    let at = p.add(dir.scale(near.min(ground)))
+    let (n, color) = if ground < near { (vec3(0.0, 1.0, 0.0), vec3(0.2, 0.21, 0.23)) } else {
+        let b = boxes[hit]
+        let (dx, dy, dz) = (((at.x - b.lo.x).abs()).min((at.x - b.hi.x).abs()), ((at.y - b.lo.y).abs()).min((at.y - b.hi.y).abs()), ((at.z - b.lo.z).abs()).min((at.z - b.hi.z).abs()))
+        let n = if dx < dy && dx < dz { vec3(-dir.x.signum(), 0.0, 0.0) } else if dy < dz { vec3(0.0, -dir.y.signum(), 0.0) } else { vec3(0.0, 0.0, -dir.z.signum()) }
+        (n, vec3(0.5, 0.48, 0.44).lerp(b.color, 0.3))
+    }
+    let facing = n.dot(SUN)
+    let e = vec3(0.3, 0.3, 0.31)
+    if facing > 0.0 && !blocked(boxes, at.add(n.scale(0.02)), SUN, 90.0) { e = e.add(SUN_LIGHT.scale(facing)) }
+    vec3(e.x * color.x, e.y * color.y, e.z * color.z)
+}
+
+/// Evens out the grain between neighbouring points.
+priv fn blur_grid(g: Vec<f32>, nu: u32, nv: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(g.len())
+    for j in 0..nv.to_i32() {
+        for i in 0..nu.to_i32() {
+            let sum = std.simd.f32x4.splat(0.0)
+            let w: f32 = 0.0
+            for dj in -1..=1i32 {
+                for di in -1..=1i32 {
+                    let (x, y) = (i + di, j + dj)
+                    if x < 0 || y < 0 || x >= nu.to_i32() || y >= nv.to_i32() { continue }
+                    let k: f32 = if di == 0 && dj == 0 { 2.0 } else { 1.0 }
+                    sum = sum + std.simd.f32x4.load_slice(g, (y * nu.to_i32() + x).to_u64() * 4) * std.simd.f32x4.splat(k)
+                    w += k
+                }
+            }
+            for x in std.simd.f32x4.to_array(sum) { out.push(x / w) }
+        }
+    }
+    out
+}

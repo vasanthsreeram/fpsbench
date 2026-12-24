@@ -1,0 +1,339 @@
+namespace fpsbench
+
+// The pictures on the film's walls, floors and crates. All of them are made here, at the start.
+
+/// A picture with smaller copies of itself: red, green, blue, and how much it glows.
+pub struct Texture { pub w: u64, pub h: u64, pub repeat: bool, pub starts: Vec<u64>, pub px: Vec<u32> }
+
+priv fn pack(c: Vec3, a: f32) -> u32 {
+    (c.x.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32() | (c.y.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32() << 8 | (c.z.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32() << 16 | (a.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32() << 24
+}
+
+@derive(Copy, Eq)
+pub enum Motif { Concrete, Crate, Energy, Facade, Floor }
+
+/// Works out every pixel from its place, all rows at once, and then the smaller copies.
+pub fn Texture.paint(motif: Motif, map: FilmMap, font: Font) -> Texture needs { std.tasks.Tasks } {
+    let (w, h): (u64, u64) = match motif { .Concrete => (1024, 1024), .Facade => (256, 256), .Floor => ((map.width * FLOOR_FINE).to_u64(), (map.depth * FLOOR_FINE).to_u64()), _ => (512, 512) }
+    let px: Vec<u32> = Vec.filled(w * h, 0)
+    std.tasks.par_for_chunks_mut(mut px, w) { y, mut row =>
+        for x in 0..w {
+            let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let (c, a) = match motif { .Concrete => concrete_at(px, py), .Crate => crate_at(font, px, py), .Energy => energy_at(px, py), .Facade => facade_at(px, py), .Floor => floor_at(map, font, px, py) }
+            row[x] = pack(c, a)
+        }
+    }
+    let starts: Vec<u64> = [0]
+    let (lw, lh, from_) = (w, h, 0u64)
+    while lw > 4 && lh > 4 {
+        let (nw, nh) = (lw / 2, lh / 2)
+        starts.push(px.len())
+        let next: Vec<u32> = Vec.with_capacity(nw * nh)
+        for y in 0..nh { for x in 0..nw { next.push(average4(px[from_ + y * 2 * lw + x * 2], px[from_ + y * 2 * lw + x * 2 + 1], px[from_ + (y * 2 + 1) * lw + x * 2], px[from_ + (y * 2 + 1) * lw + x * 2 + 1])) } }
+        from_ = px.len()
+        for p in next { px.push(p) }
+        lw = nw
+        lh = nh
+    }
+    Texture { w, h, repeat: motif == .Concrete || motif == .Facade, starts, px }
+}
+
+@inline
+priv fn average4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let lo = (a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff) + 0x20002
+    let hi = ((a >> 8) & 0xff00ff) + ((b >> 8) & 0xff00ff) + ((c >> 8) & 0xff00ff) + ((d >> 8) & 0xff00ff) + 0x20002
+    ((lo >> 2) & 0xff00ff) | (((hi >> 2) & 0xff00ff) << 8)
+}
+
+/// Four bytes spread over a u64, so that all of them can be mixed at once.
+@inline
+@overflow(wrap)
+priv fn spread(p: u32) -> u64 {
+    let x = p.to_u64()
+    (x & 0xff00ff) | ((x & 0xff00ff00) << 24)
+}
+
+@inline
+@overflow(wrap)
+priv fn mix4(a: u64, b: u64, t: u64) -> u64 { ((a * (256 - t) + b * t) >> 8) & 0x00ff00ff00ff00ff }
+
+/// The color at a place counted in pixels of the full picture, from the copy `level`.
+@inline
+@overflow(wrap)
+pub fn Texture.at(t: Texture, u: f32, v: f32, level: u32) -> u64 {
+    let k = std.num.min(level.to_u64(), t.starts.len() - 1)
+    let w = (t.w >> k).to_i64()
+    let h = (t.h >> k).to_i64()
+    let shrink = 1.0 / (1u32 << k.to_u32()).to_f32()
+    // 256 steps between two pixels.
+    let x = (u * shrink * 256.0).floor().to_i64() - 128
+    let y = (v * shrink * 256.0).floor().to_i64() - 128
+    let x0 = x >> 8
+    let y0 = y >> 8
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+    if t.repeat {
+        x0 = x0 & (w - 1)
+        x1 = x1 & (w - 1)
+        y0 = y0 & (h - 1)
+        y1 = y1 & (h - 1)
+    } else {
+        x0 = std.num.clamp(x0, 0, w - 1)
+        x1 = std.num.clamp(x1, 0, w - 1)
+        y0 = std.num.clamp(y0, 0, h - 1)
+        y1 = std.num.clamp(y1, 0, h - 1)
+    }
+    let start = t.starts[k].to_i64()
+    let fx = (x & 255).to_u64()
+    let a = mix4(spread(t.px[(start + y0 * w + x0).to_u64()]), spread(t.px[(start + y0 * w + x1).to_u64()]), fx)
+    let b = mix4(spread(t.px[(start + y1 * w + x0).to_u64()]), spread(t.px[(start + y1 * w + x1).to_u64()]), fx)
+    mix4(a, b, (y & 255).to_u64())
+}
+
+/// A steady "random" number from 0 to 1 for a whole-numbered place.
+@inline
+@overflow(wrap)
+pub fn grain(x: i32, y: i32, seed: u32) -> f32 {
+    let h = x.to_u32() * 0x9E3779B1 ^ y.to_u32() * 0x85EBCA77 ^ seed * 0xC2B2AE3D
+    h ^= h >> 15
+    h = h * 0x2C1B3C6D
+    h ^= h >> 12
+    h = h * 0x297A2D39
+    h ^= h >> 15
+    (h >> 8).to_f32() / 16777216.0
+}
+
+/// Soft noise that repeats after `period` steps.
+pub fn cloud(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor())
+    let (tx, ty) = (smooth(x - fx), smooth(y - fy))
+    let (x0, y0) = (wrap_to(fx.to_i32(), period), wrap_to(fy.to_i32(), period))
+    let (x1, y1) = (wrap_to(x0 + 1, period), wrap_to(y0 + 1, period))
+    mix(mix(grain(x0, y0, seed), grain(x1, y0, seed), tx), mix(grain(x0, y1, seed), grain(x1, y1, seed), tx), ty)
+}
+
+@inline
+priv fn wrap_to(x: i32, n: i32) -> i32 { ((x % n) + n) % n }
+
+/// Several sizes of soft noise together.
+priv fn clouds(x: f32, y: f32, period: i32, seed: u32, layers: u32) -> f32 {
+    let (sum, part, size) = (0.0f32, 0.5f32, 1.0f32)
+    for i in 0..layers {
+        sum += part * cloud(x * size, y * size, period * size.to_i32(), seed + i)
+        size *= 2.0
+        part *= 0.5
+    }
+    sum
+}
+
+/// How much of a pixel lies inside: `d` is the distance to the edge in pixels, and inside is negative.
+@inline
+priv fn cover(d: f32) -> f32 { (0.5 - d).clamp(0.0, 1.0) }
+
+priv fn gray(x: f32) -> Vec3 { vec3(x, x, x) }
+priv fn css(s: str) -> Vec3 {
+    let c = hex(s)
+    vec3(c[0].to_f32() / 255.0, c[1].to_f32() / 255.0, c[2].to_f32() / 255.0)
+}
+
+/// Cast concrete with joints and bolt holes: 4 m by 4 m.
+priv fn concrete_at(x: f32, y: f32) -> (Vec3, f32) {
+    let c = css("#cfcbc4")
+    let shade: f32 = 1.0 + (clouds(x / 128.0, y / 128.0, 8, 5, 4) - 0.47) * 0.2 + (grain(x.to_i32() / 2, y.to_i32() / 2, 11) - 0.5) * 0.055 + (cloud(x / 6.0, y / 6.0, 170, 12) - 0.5) * 0.05
+    let px = (x / 512.0).floor()
+    let py = (y / 512.0).floor()
+    shade += (grain(px.to_i32(), py.to_i32(), 77) - 0.5) * 0.09
+    let (lx, ly) = (x - px * 512.0, y - py * 512.0)
+    // Rain marks hang from the joints. The picture's y runs upwards on the wall.
+    let down = 512.0 - ly
+    let streak = cloud(x / 9.0, py * 7.0 + 0.5, 114, 21) * cloud(x / 41.0, py * 5.0 + 0.5, 25, 22)
+    shade -= (streak - 0.3).max(0.0) * 0.42 * (1.0 - down / (120.0 + 380.0 * cloud(x / 23.0, 3.5, 45, 23))).max(0.0)
+    for (hx, hy) in [(60.0f32, 60.0f32), (452.0, 60.0), (60.0, 452.0), (452.0, 452.0)] {
+        let d = ((lx - hx) * (lx - hx) + (ly - hy) * (ly - hy)).sqrt()
+        shade *= 1.0 - 0.58 * cover((d - 7.0) * 0.7)
+        if ly < hy { shade += 0.16 * cover((d - 8.5).abs() - 1.2) }
+    }
+    let edge = lx.min(512.0 - lx).min(ly.min(512.0 - ly))
+    shade *= 1.0 - 0.55 * cover((edge - 3.0) * 0.8)
+    if (lx > 3.0 && lx < 7.0) || (ly > 505.0 && ly < 509.0) { shade += 0.1 }
+    (c.scale(shade), 0.0)
+}
+
+/// Bars of a crate's frame, as how deep a place is inside one.
+priv fn in_bar(x: f32, y: f32, x0: f32, y0: f32, w: f32, h: f32) -> f32 { (x - x0).min(x0 + w - x).min((y - y0).min(y0 + h - y)) }
+
+priv fn framed(base: Vec3, x: f32, y: f32, dark: Vec3, light: Vec3, bars: [(f32, f32, f32, f32)]) -> Vec3 {
+    let c = base
+    for b in bars {
+        let d = in_bar(x, y, b.0, b.1, b.2, b.3)
+        if d < -6.0 { continue }
+        if d < 0.0 { c = c.scale(1.0 - 0.45 * (1.0 + d / 6.0)) } else { c = if y - b.1 < 4.0 || x - b.0 < 4.0 { light } else { dark } }
+    }
+    c
+}
+
+/// The side of a wooden crate. `up` is the picture's top.
+priv fn crate_at(font: Font, x: f32, up: f32) -> (Vec3, f32) {
+    let y = 512.0 - up
+    let row = (y / 86.0).floor()
+    let c = css("#a88557").scale(0.86 + 0.26 * grain(row.to_i32(), 3, 31))
+    let bend = cloud(x / 160.0, row * 3.0 + 0.5, 64, 32) * 14.0
+    c = c.scale(0.86 + 0.26 * cloud(x / 90.0 + row * 7.0, (y + bend) / 3.2, 4096, 33) + (grain(x.to_i32(), y.to_i32(), 34) - 0.5) * 0.06)
+    if (y - row * 86.0).min((row + 1.0) * 86.0 - y) < 2.5 { c = c.scale(0.32) }
+    let mark = font.ink("LL-07", x - 92.0, y - 160.0, 50.0, 1).max(font.ink("KEEP DRY", x - 94.0, y - 194.0, 23.0, 1))
+    c = c.lerp(vec3(0.94, 0.92, 0.88), mark * 0.8 * (0.6 + 0.5 * cloud(x / 7.0, y / 7.0, 512, 35)).min(1.0))
+    let dirt = 0.9 + 0.2 * cloud(x / 30.0, y / 30.0, 512, 36)
+    c = framed(c, x, y, css("#3d4148"), css("#6d737d"), [(0.0, 0.0, 512.0, 52.0), (0.0, 460.0, 512.0, 52.0), (0.0, 0.0, 52.0, 512.0), (460.0, 0.0, 52.0, 512.0), (52.0, 230.0, 408.0, 52.0)])
+    (bolts(c, x, y).scale(dirt), 0.0)
+}
+
+priv fn bolts(c: Vec3, x: f32, y: f32) -> Vec3 {
+    let out = c
+    for bx in [26.0f32, 486.0] {
+        for by in [26.0f32, 256.0, 486.0] {
+            let d = ((x - bx) * (x - bx) + (y - by) * (y - by)).sqrt()
+            out = out.scale(1.0 - 0.4 * cover(d - 10.0)).lerp(css("#8a919c"), cover(d - 7.5))
+        }
+    }
+    out
+}
+
+/// The side of an energy crate. What glows is in the fourth channel.
+priv fn energy_at(x: f32, up: f32) -> (Vec3, f32) {
+    let y = 512.0 - up
+    let c = framed(css("#39404b"), x, y, css("#1d2128"), css("#5c6675"), [(0.0, 0.0, 512.0, 52.0), (0.0, 460.0, 512.0, 52.0), (0.0, 0.0, 52.0, 512.0), (460.0, 0.0, 52.0, 512.0), (150.0, 110.0, 212.0, 292.0)])
+    if in_bar(x, y, 176.0, 136.0, 160.0, 240.0) > 0.0 { c = css("#0e1116") }
+    if in_bar(x, y, 60.0, 428.0, 392.0, 24.0) > 0.0 {
+        let s = x + (y - 428.0) * 0.8
+        if s - (s / 44.0).floor() * 44.0 > 22.0 { c = css("#e8b93b") }
+    }
+    c = bolts(c, x, y).scale(0.88 + 0.22 * cloud(x / 26.0, y / 26.0, 512, 41) + (grain(x.to_i32(), y.to_i32(), 42) - 0.5) * 0.05)
+    let glow: f32 = 0.0
+    for i in 0..5u64 { glow = glow.max(halo(in_bar(x, y, 192.0, 156.0 + i.to_f32() * 44.0, 128.0, 20.0), 9.0)) }
+    glow = glow.max(halo(in_bar(x, y, 66.0, 96.0, 8.0, 320.0), 8.0)).max(halo(in_bar(x, y, 438.0, 96.0, 8.0, 320.0), 8.0))
+    (c, glow)
+}
+
+/// Full inside, and a faint light around it.
+priv fn halo(d: f32, reach: f32) -> f32 { if d >= 0.0 { 1.0 } else { 0.35 * (1.0 + d / reach).max(0.0) * (1.0 + d / reach).max(0.0) } }
+
+/// Two floors of a house: 4 m by 4 m.
+priv fn facade_at(x: f32, up: f32) -> (Vec3, f32) {
+    let y = 256.0 - up
+    let c = css("#cfcac3").scale(0.93 + 0.14 * cloud(x / 20.0, y / 20.0, 64, 51))
+    if y > 122.0 && y < 129.0 { c = c.scale(0.68) }
+    for row in 0..2i32 {
+        for col in 0..3i32 {
+            let d = in_bar(x, y, 20.0 + col.to_f32() * 80.0, 28.0 + row.to_f32() * 128.0, 56.0, 62.0)
+            if d > 0.0 { c = if col == 1 && row == 0 { css("#ffce8a") } else { css("#39424f") } }
+        }
+    }
+    (c, 0.0)
+}
+
+const ZONE_A: str = "#ff8a3d"
+const ZONE_B: str = "#4aa8ff"
+const ZONE_C: str = "#3ddc97"
+const ZONE_MID: str = "#ffc45c"
+const ZONE_BAY: str = "#ff9f5a"
+
+/// The color of the part of the arena a place is in.
+pub fn zone_tint(map: FilmMap, x: f32, z: f32) -> Vec3 {
+    if !map.arena { return css(ZONE_B) }
+    let u = x / map.width * 60.0
+    let v = z / map.depth * 52.0
+    css(if v < 8.5 || v > 39.0 { "#9c9a96" } else if u < 19.5 { ZONE_A } else if u < 39.0 { if v < 23.5 { ZONE_B } else { ZONE_MID } } else if v < 22.0 { ZONE_C } else if u < 50.0 { ZONE_BAY } else { ZONE_C })
+}
+
+/// Pixels a meter on the floor's picture.
+const FLOOR_FINE: f32 = 48.0
+
+/// The whole floor: tiles, zone colors, letters and lane lines.
+priv fn floor_at(map: FilmMap, font: Font, px: f32, py: f32) -> (Vec3, f32) {
+    let signs: [(str, f32, f32, f32, str); 4] = [("A", 6.3, 20.0, 3.4, ZONE_A), ("B", 30.0, 11.8, 3.2, ZONE_B), ("C", 53.6, 19.8, 3.4, ZONE_C), ("M", 30.0, 27.4, 2.8, ZONE_MID)]
+    let lanes: [(f32, f32, f32, f32); 5] = [(2.5, 41.5, 57.5, 41.5), (2.5, 7.2, 57.5, 7.2), (4.9, 24.0, 4.9, 39.0), (55.0, 24.0, 55.0, 39.0), (30.0, 33.5, 30.0, 41.0)]
+    let x = px / FLOOR_FINE
+    let z = py / FLOOR_FINE
+    let (tx, tz) = ((x * 0.5).floor(), (z * 0.5).floor())
+    let c = css("#7b7f87").lerp(zone_tint(map, tx * 2.0 + 1.0, tz * 2.0 + 1.0), 0.1)
+    let shade: f32 = 1.0 + (grain(tx.to_i32(), tz.to_i32(), 61) - 0.5) * 0.13 + (clouds(x * 0.6, z * 0.6, 512, 62, 4) - 0.47) * 0.26 + (grain(px.to_i32() / 2, py.to_i32() / 2, 63) - 0.5) * 0.06 + (cloud(px / 5.0, py / 5.0, 4096, 64) - 0.5) * 0.06
+    if map.arena {
+        for s in signs {
+            let (dx, dz) = (x - s.1, z - s.2)
+            let half = s.3 * 0.62
+            let size = s.3 * FLOOR_FINE
+            if dx.abs() > half + 0.2 || dz.abs() > half + 0.2 { continue }
+            let ring = cover(((dx.abs().max(dz.abs()) - half).abs() - 0.06) * FLOOR_FINE)
+            let ink = font.ink(s.0, dx * FLOOR_FINE + font.width(s.0, size, 1) * 0.5, -dz * FLOOR_FINE + size * 0.36, size, 1)
+            c = c.lerp(css(s.4), ring.max(ink) * 0.5)
+        }
+        for l in lanes {
+            let along = if l.1 == l.3 { x - l.0 } else { z - l.1 }
+            let across = if l.1 == l.3 { z - l.1 } else { x - l.0 }
+            let len = (l.2 - l.0) + (l.3 - l.1)
+            if along > 0.0 && along < len && along - (along / 1.5).floor() * 1.5 < 0.8 { c = c.lerp(css("#f2d36b"), 0.42 * cover((across.abs() - 0.045) * FLOOR_FINE)) }
+        }
+    }
+    let (jx, jz) = (x - (x * 0.5).round() * 2.0, z - (z * 0.5).round() * 2.0)
+    shade *= 1.0 - 0.5 * cover((jx.abs().min(jz.abs()) - 0.022) * FLOOR_FINE)
+    if (jx > 0.022 && jx < 0.05) || (jz > 0.022 && jz < 0.05) { shade += 0.06 }
+    (c.scale(shade), 0.0)
+}
+
+/// The film's letters. Every pixel of the picture says how far the edge is.
+pub struct Font { w: u64, px: Vec<u8>, glyphs: Vec<[f32; 4]> }
+
+pub fn Font.load() -> Font fails { image.Error, std.Malformed } {
+    let text = FONT_ATLAS.replace("\n", "").replace(" ", "")
+    let picture = image.decode(std.enc.base64_decode_vec(text, .Standard)?, image.Caps.default())?
+    let n: Vec<f32> = [std.num.parse_f32(w)? for w in words_of(FONT_GLYPHS.replace("\n", " "))]
+    let glyphs: Vec<[f32; 4]> = [[n[i * 4], n[i * 4 + 1], n[i * 4 + 2], n[i * 4 + 3]] for i in 0..n.len() / 4]
+    let stride = picture.pixels.len() / (picture.w.to_u64() * picture.h.to_u64())
+    Font { w: picture.w.to_u64(), px: [picture.pixels[i * stride] for i in 0..picture.pixels.len() / stride], glyphs }
+}
+
+/// The place of a character in the table. `bold` is 0 or 1.
+pub fn Font.glyph(f: Font, ch: u32, bold: u64) -> [f32; 4] {
+    let i: u64 = 31
+    if ch >= 32 && ch < 127 { i = ch.to_u64() - 32 } else {
+        let k: u64 = 95
+        for e in FONT_EXTRA.chars() {
+            if e == ch { i = k }
+            k += 1
+        }
+    }
+    f.glyphs[i + bold * f.glyphs.len() / 2]
+}
+
+pub fn Font.width(f: Font, text: str, size: f32, bold: u64) -> f32 {
+    let w: f32 = 0.0
+    for ch in text.chars() { w += f.glyph(ch, bold)[3] }
+    w * size / FONT_SIZE
+}
+
+/// How far a place is inside a glyph's edge, in the picture's pixels.
+@inline
+pub fn Font.edge(f: Font, g: [f32; 4], x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 || x >= g[2] - 1.0 || y >= FONT_CELL.to_f32() - 1.0 { return -FONT_PAD }
+    let (fx, fy) = (x + g[0], y + g[1])
+    let i = fy.to_u64() * f.w + fx.to_u64()
+    let (tx, ty) = (fx - fx.floor(), fy - fy.floor())
+    let a = mix(f.px[i].to_f32(), f.px[i + 1].to_f32(), tx)
+    let b = mix(f.px[i + f.w].to_f32(), f.px[i + f.w + 1].to_f32(), tx)
+    (mix(a, b, ty) - 128.0) / 127.0 * FONT_PAD
+}
+
+/// How much ink a text has at a place, counted from the start of its baseline.
+pub fn Font.ink(f: Font, text: str, x: f32, y: f32, size: f32, bold: u64) -> f32 {
+    let k = FONT_SIZE / size
+    let left = x * k
+    if left < -FONT_PAD || y * k > 16.0 || y * k < -FONT_SIZE - 6.0 { return 0.0 }
+    let best: f32 = 0.0
+    for ch in text.chars() {
+        let g = f.glyph(ch, bold)
+        if left < g[3] + FONT_PAD { best = best.max((f.edge(g, left + FONT_PAD + 0.5, y * k + FONT_PAD + FONT_SIZE - 0.5) / k + 0.5).clamp(0.0, 1.0)) }
+        left -= g[3]
+        if left < -FONT_PAD { break }
+    }
+    best
+}

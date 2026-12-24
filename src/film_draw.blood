@@ -1,0 +1,1011 @@
+namespace fpsbench
+
+// Turns one moment into one picture: which surface each pixel shows, then its light, then the glow.
+// A pixel is looked at in four places, so edges are smooth, but its color is worked out once per surface.
+
+@derive(Copy)
+pub struct FilmCam { pub eye: Vec3, pub right: Vec3, pub up: Vec3, pub forward: Vec3, pub focal: f32 }
+
+/// A camera with this width of view in radians.
+pub fn FilmCam.look(eye: Vec3, forward: Vec3, wide: f32, w: u64) -> FilmCam {
+    let right = vec3(0.0, 1.0, 0.0).cross(forward)
+    right = if right.length() < 0.001 { vec3(1.0, 0.0, 0.0) } else { right.normalized() }
+    FilmCam { eye, right, up: forward.cross(right).normalized(), forward, focal: w.to_f32() * 0.5 / (wide * 0.5).tan() }
+}
+
+@inline
+pub fn FilmCam.see(c: FilmCam, p: Vec3) -> Vec3 {
+    let d = p.sub(c.eye)
+    vec3(d.dot(c.right), d.dot(c.up), d.dot(c.forward))
+}
+
+/// A line across the picture: a * x + b * y + c.
+@derive(Copy)
+priv struct Line2 { a: f32, b: f32, c: f32 }
+
+@inline
+priv fn Line2.at(l: Line2, x: f32, y: f32) -> f32 { l.a * x + l.b * y + l.c }
+
+/// A flat shape on the picture. Its corners' lines are positive inside. `z` is one over the distance.
+@derive(Copy)
+priv struct Shape { first: u32, lines: u32, z: Line2, x0: i32, y0: i32, x1: i32, y1: i32, id: u32 }
+
+/// A corner on the picture, with its normal in the world.
+@derive(Copy)
+priv struct Seen { x: f32, y: f32, z: f32, normal: Vec3 }
+
+/// What a triangle of a body needs for its light.
+@derive(Copy)
+priv struct SkinTri { a: u32, b: u32, c: u32, body: u32, bone: u32, finish: u32 }
+
+/// Short-lived light on top of the picture: a line, a dot or a star.
+@derive(Copy)
+pub struct Spark { pub from_: Vec3, pub to: Vec3, pub size: f32, pub color: Vec3, pub star: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Glint { ax: f32, ay: f32, bx: f32, by: f32, za: f32, zb: f32, r: f32, color: Vec3, star: f32 }
+
+/// A ring of light on the floor.
+@derive(Copy)
+pub struct Ring { pub at: Vec3, pub radius: f32, pub width: f32, pub color: Vec3 }
+
+/// A body as the picture needs it.
+pub struct Body {
+    pub person: u64
+    pub pose: Pose
+    pub gun: u64
+    pub at: Vec3
+    /// Only arms and gun, right in front of the camera.
+    pub own: bool
+    pub hidden: bool
+}
+
+/// Everything in one picture but the arena.
+pub struct Scene {
+    pub cam: FilmCam
+    pub bodies: Vec<Body>
+    pub sparks: Vec<Spark>
+    pub rings: Vec<Ring>
+    pub flashes: Vec<Spark>
+    pub fog: f32
+}
+
+const TILE: u64 = 64
+const BODY_ID: u32 = 0x8000_0000
+/// The four places in a pixel.
+const SPOTS: [(f32, f32); 4] = [(-0.125, -0.375), (0.375, -0.125), (-0.375, 0.125), (0.125, 0.375)]
+/// The size of a body's shadow, in points and in meters to each side.
+const SHADE_N: u64 = 144
+const SHADE_REACH: f32 = 1.9
+
+/// A body's shadow, seen from the sun: how close its surface is, and a soft outline.
+priv struct Shade { center: Vec3, depth: Vec<f32>, soft: Vec<f32>, sun_boxes: Vec<FilmBox>, ambient: Vec3, on: bool }
+
+/// The working memory for pictures of one size. Each worker has its own.
+pub struct Studio {
+    pub w: u64
+    pub h: u64
+    red: Vec<f32>
+    green: Vec<f32>
+    blue: Vec<f32>
+    lines: Vec<Line2>
+    shapes: Vec<Shape>
+    patches: Vec<SkinTri>
+    seen: Vec<Seen>
+    bones: Vec<Place>
+    glints: Vec<Glint>
+    bins: Vec<Vec<u32>>
+    glint_bins: Vec<Vec<u32>>
+    z: Vec<f32>
+    id: Vec<u32>
+    shades: Vec<Shade>
+    bloom: Vec<f32>
+    bloom2: Vec<f32>
+    /// The finished picture: red, green and blue in the low bytes.
+    pub px: Vec<u32>
+}
+
+pub fn Studio.new(w: u64, h: u64) -> Studio {
+    let tiles = ((w + TILE - 1) / TILE) * ((h + TILE - 1) / TILE)
+    Studio {
+        w, h, red: Vec.filled(w * h, 0.0), green: Vec.filled(w * h, 0.0), blue: Vec.filled(w * h, 0.0), lines: [], shapes: [], patches: [], seen: [], bones: [], glints: [],
+        bins: [[] for _ in 0..tiles], glint_bins: [[] for _ in 0..tiles], z: Vec.filled(TILE * TILE * 4, 0.0), id: Vec.filled(TILE * TILE * 4, 0), shades: [],
+        bloom: Vec.filled((w / 4 + 1) * (h / 4 + 1) * 4, 0.0), bloom2: Vec.filled((w / 16 + 1) * (h / 16 + 1) * 4, 0.0), px: Vec.filled(w * h, 0)
+    }
+}
+
+/// Draws a scene without its display.
+pub fn Studio.draw(mut s: Studio, world: World, people: Vec<Person>, scene: Scene) {
+    s.lines.clear()
+    s.shapes.clear()
+    s.patches.clear()
+    s.seen.clear()
+    s.bones.clear()
+    s.glints.clear()
+    for b in mut s.bins { b.clear() }
+    for b in mut s.glint_bins { b.clear() }
+    s.cast_shades(world, people, scene)
+    for i in 0..scene.bodies.len() { if !scene.bodies[i].hidden { s.push_body(people[scene.bodies[i].person], scene.bodies[i], i.to_u32(), scene.cam) } }
+    s.push_world(world, scene.cam)
+    for f in scene.sparks { s.push_spark(f, scene.cam) }
+    let (nx, ny) = ((s.w + TILE - 1) / TILE, (s.h + TILE - 1) / TILE)
+    for ty in 0..ny { for tx in 0..nx { s.tile(world, people, scene, tx, ty, ty * nx + tx) } }
+    s.finish()
+}
+
+/// Projects the rectangles that face the camera, near ones first.
+priv fn Studio.push_world(mut s: Studio, world: World, cam: FilmCam) {
+    let order: Vec<(u32, u32)> = Vec.with_capacity(world.faces.len())
+    for i in 0..world.faces.len() {
+        let f: view Face = world.faces[i]
+        let eye = match f.axis { 0 => cam.eye.x, 1 => cam.eye.y, _ => cam.eye.z }
+        if (eye > f.plane) != f.front || eye == f.plane { continue }
+        let near = f.point((match f.axis { 0 => cam.eye.z, _ => cam.eye.x }).clamp(f.u0, f.u1), (match f.axis { 1 => cam.eye.z, _ => cam.eye.y }).clamp(f.v0, f.v1))
+        order.push(((near.dist(cam.eye) * 1000.0).to_u32(), i.to_u32()))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for o in order {
+        let f: view Face = world.faces[o.1.to_u64()]
+        let p: [Vec3; 4] = [cam.see(f.point(f.u0, f.v0)), cam.see(f.point(f.u1, f.v0)), cam.see(f.point(f.u1, f.v1)), cam.see(f.point(f.u0, f.v1))]
+        s.push_flat(p, cam.focal, o.1 + 1)
+    }
+}
+
+const NEAR_CUT: f32 = 0.05
+
+/// Cuts a rectangle off behind the camera and puts the rest on the picture.
+priv fn Studio.push_flat(mut s: Studio, p: [Vec3; 4], focal: f32, id: u32) {
+    let kept: [Vec3; 6] = [ZERO; 6]
+    let n: u64 = 0
+    for i in 0..4u64 {
+        let (a, b) = (p[i], p[(i + 1) % 4])
+        if a.z >= NEAR_CUT {
+            kept[n] = a
+            n += 1
+        }
+        if (a.z >= NEAR_CUT) != (b.z >= NEAR_CUT) {
+            kept[n] = a.lerp(b, (NEAR_CUT - a.z) / (b.z - a.z))
+            n += 1
+        }
+    }
+    if n < 3 { return }
+    let (cx, cy) = (s.w.to_f32() * 0.5, s.h.to_f32() * 0.5)
+    let (x0, y0, x1, y1) = (1000000.0f32, 1000000.0f32, -1000000.0f32, -1000000.0f32)
+    let xy: [(f32, f32); 6] = [(0.0, 0.0); 6]
+    let area: f32 = 0.0
+    for i in 0..n {
+        let k = focal / kept[i].z
+        xy[i] = (cx + kept[i].x * k, cy - kept[i].y * k)
+        x0 = x0.min(xy[i].0)
+        x1 = x1.max(xy[i].0)
+        y0 = y0.min(xy[i].1)
+        y1 = y1.max(xy[i].1)
+        if i > 1 { area += (xy[i - 1].0 - xy[0].0) * (xy[i].1 - xy[0].1) - (xy[i - 1].1 - xy[0].1) * (xy[i].0 - xy[0].0) }
+    }
+    if area.abs() < 0.01 { return }
+    // One over the distance is a plane over the picture. The rectangle's own plane gives it exactly.
+    let normal = p[1].sub(p[0]).cross(p[3].sub(p[0]))
+    let k = 1.0 / normal.dot(p[0])
+    let z = Line2 { a: normal.x * k / focal, b: -normal.y * k / focal, c: normal.z * k - (normal.x * cx - normal.y * cy) * k / focal }
+    let sign = area.signum()
+    let first = s.lines.len().to_u32()
+    for i in 0..n {
+        let (a, b) = (xy[i], xy[(i + 1) % n])
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let len = (dx * dx + dy * dy).sqrt().max(0.00001) * sign
+        s.lines.push(Line2 { a: -dy / len, b: dx / len, c: (dy * a.0 - dx * a.1) / len })
+    }
+    s.push_shape(Shape { first, lines: n.to_u32(), z, x0: x0.floor().max(-1.0).to_i32(), y0: y0.floor().max(-1.0).to_i32(), x1: x1.ceil().min(s.w.to_f32()).to_i32(), y1: y1.ceil().min(s.h.to_f32()).to_i32(), id })
+}
+
+/// Notes a shape in every tile it may touch.
+priv fn Studio.push_shape(mut s: Studio, shape: Shape) {
+    let t = shape
+    t.x0 = std.num.max(t.x0, 0)
+    t.y0 = std.num.max(t.y0, 0)
+    t.x1 = std.num.min(t.x1, s.w.to_i32() - 1)
+    t.y1 = std.num.min(t.y1, s.h.to_i32() - 1)
+    if t.x0 > t.x1 || t.y0 > t.y1 { return }
+    let i = s.shapes.len().to_u32()
+    s.shapes.push(t)
+    let nx = (s.w + TILE - 1) / TILE
+    for ty in t.y0.to_u64() / TILE..=t.y1.to_u64() / TILE { for tx in t.x0.to_u64() / TILE..=t.x1.to_u64() / TILE { s.bins[ty * nx + tx].push(i) } }
+}
+
+/// How fine a body has to be at a distance.
+priv fn level_of(pixels_a_meter: f32) -> u64 { if pixels_a_meter > 150.0 { 0 } else if pixels_a_meter > 48.0 { 1 } else { 2 } }
+
+priv fn Studio.push_body(mut s: Studio, person: Person, b: Body, index: u32, cam: FilmCam) {
+    let gun: view Gun = person.guns[b.gun]
+    if b.own {
+        for i in [3u64, 4, 9, 10] { s.push_bone(person.bones[i].levels[0], b.pose.bones[i], index, cam, 0.02) }
+        s.push_bone(gun.bone.levels[0], b.pose.gun, index, cam, 0.02)
+        return
+    }
+    let mid = cam.see(b.at.add(vec3(0.0, 0.9, 0.0)))
+    if mid.z < -1.5 { return }
+    let level = level_of(cam.focal / mid.z.max(0.1))
+    for i in 0..person.bones.len() { s.push_bone(person.bones[i].levels[level], b.pose.bones[i], index, cam, 0.06) }
+    s.push_bone(gun.bone.levels[level], b.pose.gun, index, cam, 0.06)
+    if !b.pose.cloak.is_empty() {
+        let cloth = Mesh { corners: b.pose.cloak.clone(), facets: cloak_facets((person.finishes.len() - 1).to_u32()) }
+        s.push_bone(cloth, Place {}, index, cam, 0.06)
+    }
+}
+
+/// Both sides of the cloak.
+priv fn cloak_facets(finish: u32) -> Vec<Facet> {
+    let out: Vec<Facet> = []
+    let n = CLOAK.to_u32()
+    for j in 0..n - 1 {
+        for i in 0..n - 1 {
+            let a = j * n + i
+            for t in [(a, a + 1, a + n), (a + 1, a + n + 1, a + n)] {
+                out.push(Facet { a: t.0, b: t.1, c: t.2, finish })
+                out.push(Facet { a: t.0, b: t.2, c: t.1, finish })
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn Studio.push_bone(mut s: Studio, mesh: Mesh, place: Place, body: u32, cam: FilmCam, near: f32) {
+    if mesh.facets.is_empty() { return }
+    let bone = s.bones.len().to_u32()
+    s.bones.push(place)
+    let base = s.seen.len().to_u32()
+    let (cx, cy) = (s.w.to_f32() * 0.5, s.h.to_f32() * 0.5)
+    // From the bone straight to the camera.
+    let at = cam.see(place.at)
+    let bx = vec3(place.turn.x.dot(cam.right), place.turn.x.dot(cam.up), place.turn.x.dot(cam.forward))
+    let by = vec3(place.turn.y.dot(cam.right), place.turn.y.dot(cam.up), place.turn.y.dot(cam.forward))
+    let bz = vec3(place.turn.z.dot(cam.right), place.turn.z.dot(cam.up), place.turn.z.dot(cam.forward))
+    for c in mesh.corners {
+        let p = at.add(bx.scale(c.at.x)).add(by.scale(c.at.y)).add(bz.scale(c.at.z))
+        if p.z < near { s.seen.push(Seen { x: 0.0, y: 0.0, z: 0.0, normal: ZERO }) } else {
+            let k = 1.0 / p.z
+            s.seen.push(Seen { x: cx + p.x * k * cam.focal, y: cy - p.y * k * cam.focal, z: k, normal: place.turn.apply(c.normal) })
+        }
+    }
+    let (w, h) = (s.w.to_f32(), s.h.to_f32())
+    for f in mesh.facets {
+        let a = s.seen[(base + f.a).to_u64()]
+        let b = s.seen[(base + f.b).to_u64()]
+        let c = s.seen[(base + f.c).to_u64()]
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        // Seen from behind, or cut by the camera.
+        if area >= -0.0001 || a.z == 0.0 || b.z == 0.0 || c.z == 0.0 { continue }
+        let x0 = a.x.min(b.x).min(c.x)
+        let x1 = a.x.max(b.x).max(c.x)
+        let y0 = a.y.min(b.y).min(c.y)
+        let y1 = a.y.max(b.y).max(c.y)
+        if x1 < 0.0 || y1 < 0.0 || x0 >= w || y0 >= h { continue }
+        let k = 1.0 / area
+        let first = s.lines.len().to_u32()
+        let la = Line2 { a: (b.y - c.y) * k, b: (c.x - b.x) * k, c: (b.x * c.y - c.x * b.y) * k }
+        let lb = Line2 { a: (c.y - a.y) * k, b: (a.x - c.x) * k, c: (c.x * a.y - a.x * c.y) * k }
+        let lc = Line2 { a: (a.y - b.y) * k, b: (b.x - a.x) * k, c: (a.x * b.y - b.x * a.y) * k }
+        s.lines.push(la)
+        s.lines.push(lb)
+        s.lines.push(lc)
+        let z = Line2 { a: la.a * a.z + lb.a * b.z + lc.a * c.z, b: la.b * a.z + lb.b * b.z + lc.b * c.z, c: la.c * a.z + lb.c * b.z + lc.c * c.z }
+        s.push_shape(Shape { first, lines: 3, z, x0: x0.floor().to_i32(), y0: y0.floor().to_i32(), x1: x1.floor().to_i32(), y1: y1.floor().to_i32(), id: BODY_ID | s.patches.len().to_u32() })
+        s.patches.push(SkinTri { a: base + f.a, b: base + f.b, c: base + f.c, body, bone, finish: f.finish })
+    }
+}
+
+priv fn Studio.push_spark(mut s: Studio, f: Spark, cam: FilmCam) {
+    let a = cam.see(f.from_)
+    let b = cam.see(f.to)
+    if a.z < 0.06 && b.z < 0.06 { return }
+    if a.z < 0.06 { a = a.lerp(b, (0.06 - a.z) / (b.z - a.z)) } else if b.z < 0.06 { b = b.lerp(a, (0.06 - b.z) / (a.z - b.z)) }
+    let (cx, cy) = (s.w.to_f32() * 0.5, s.h.to_f32() * 0.5)
+    let (ka, kb) = (cam.focal / a.z, cam.focal / b.z)
+    let r = f.size * ka.max(kb)
+    let small: f32 = if f.star > 0.0 { 1.0 } else { 1.6 * s.h.to_f32() / 1080.0 }
+    let g = Glint { ax: cx + a.x * ka, ay: cy - a.y * ka, bx: cx + b.x * kb, by: cy - b.y * kb, za: 1.0 / a.z, zb: 1.0 / b.z, r: r.max(small).min(s.h.to_f32() * 0.4), color: f.color.scale((r / small).min(1.0)), star: f.star }
+    // The width narrows with the distance, so a long line's box is only roughly its own.
+    let i = s.glints.len().to_u32()
+    let nx = ((s.w + TILE - 1) / TILE).to_i32()
+    let ny = ((s.h + TILE - 1) / TILE).to_i32()
+    let t = TILE.to_f32()
+    let (x0, x1) = (((g.ax.min(g.bx) - g.r) / t).floor().max(0.0).to_i32(), ((g.ax.max(g.bx) + g.r) / t).floor().min(nx.to_f32() - 1.0).to_i32())
+    let (y0, y1) = (((g.ay.min(g.by) - g.r) / t).floor().max(0.0).to_i32(), ((g.ay.max(g.by) + g.r) / t).floor().min(ny.to_f32() - 1.0).to_i32())
+    s.glints.push(g)
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { s.glint_bins[(y * nx + x).to_u64()].push(i) } }
+}
+
+/// Fills in which shape every spot of a tile shows.
+@overflow(wrap)
+priv fn Studio.sort_out(mut s: Studio, tx: u64, ty: u64, bin: u64) {
+    for i in 0..TILE * TILE / 2 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut s.z, i * 8)
+        std.simd.u32x8.store_slice(std.simd.u32x8.splat(0), mut s.id, i * 8)
+    }
+    let left = (tx * TILE).to_i32()
+    let top = (ty * TILE).to_i32()
+    let size = TILE.to_i32()
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let zero = std.simd.f32x8.splat(-0.0001)
+    for n in 0..s.bins[bin].len() {
+        let t = s.shapes[s.bins[bin][n].to_u64()]
+        let x0 = std.num.max(t.x0 - left, 0)
+        let x1 = std.num.min(t.x1 - left, size - 1)
+        let y0 = std.num.max(t.y0 - top, 0)
+        let y1 = std.num.min(t.y1 - top, size - 1)
+        let ox = left.to_f32() + 0.5
+        let oy = top.to_f32() + 0.5
+        // Big shapes: leave the tile if a line has all of it outside, and forget lines with all of it inside.
+        let use_: [Line2; 6] = [Line2 { a: 0.0, b: 0.0, c: 0.0 }; 6]
+        let count: u64 = 0
+        let out = false
+        for k in 0..t.lines {
+            let l = s.lines[(t.first + k).to_u64()]
+            let c = l.at(ox, oy)
+            let (dx, dy) = (l.a * 64.0, l.b * 64.0)
+            let most = c + dx.max(0.0) + dy.max(0.0) + l.a.abs() + l.b.abs()
+            let least = c + dx.min(0.0) + dy.min(0.0) - l.a.abs() - l.b.abs()
+            if most < 0.0 { out = true }
+            if least < 0.0 {
+                use_[count] = Line2 { a: l.a, b: l.b, c }
+                count += 1
+            }
+        }
+        if out { continue }
+        let z0 = t.z.at(ox, oy)
+        let id = std.simd.u32x8.splat(t.id)
+        let za = std.simd.f32x8.splat(t.z.a) * steps
+        for y in y0..=y1 {
+            let fy = y.to_f32()
+            let x = x0 & -8
+            while x <= x1 {
+                let fx = x.to_f32()
+                let at = (y * size + x).to_u64()
+                let z = za + std.simd.f32x8.splat(z0 + t.z.a * fx + t.z.b * fy)
+                for spot in 0..4u64 {
+                    let (sx, sy) = SPOTS[spot]
+                    let spot_z = z + std.simd.f32x8.splat(t.z.a * sx + t.z.b * sy)
+                    let i = spot * TILE * TILE + at
+                    let old = std.simd.f32x8.load_slice(s.z, i)
+                    let hit = spot_z > old
+                    for k in 0..count {
+                        let l = use_[k]
+                        hit = hit & (std.simd.f32x8.splat(l.a) * steps + std.simd.f32x8.splat(l.c + l.a * (fx + sx) + l.b * (fy + sy)) > zero)
+                    }
+                    if !std.simd.boolx8.any(hit) { continue }
+                    std.simd.f32x8.store_slice(std.simd.f32x8.select(hit, spot_z, old), mut s.z, i)
+                    std.simd.u32x8.store_slice(std.simd.u32x8.select(hit, id, std.simd.u32x8.load_slice(s.id, i)), mut s.id, i)
+                }
+                x += 8
+            }
+        }
+    }
+}
+
+/// What a tile's pixels have in common for their light.
+@derive(Copy)
+priv struct Row { origin: Vec3, step: Vec3 }
+
+@overflow(wrap)
+priv fn Studio.tile(mut s: Studio, world: World, people: Vec<Person>, scene: Scene, tx: u64, ty: u64, bin: u64) {
+    s.sort_out(tx, ty, bin)
+    let cam = scene.cam
+    let inv = 1.0 / cam.focal
+    let step = cam.right.scale(inv)
+    let (cx, cy) = (s.w.to_f32() * 0.5, s.h.to_f32() * 0.5)
+    let area = TILE * TILE
+    for y in 0..TILE {
+        let py = ty * TILE + y
+        if py >= s.h { break }
+        let ny = (cy - py.to_f32() - 0.5) * inv
+        let line = cam.forward.add(cam.up.scale(ny))
+        for g in 0..TILE / 8 {
+            let px = tx * TILE + g * 8
+            if px >= s.w { break }
+            let at = y * TILE + g * 8
+            let first = s.id[at]
+            let all = std.simd.u32x8.splat(first)
+            let same = std.simd.u32x8.load_slice(s.id, at) == all
+            same = same & (std.simd.u32x8.load_slice(s.id, area + at) == all) & (std.simd.u32x8.load_slice(s.id, area * 2 + at) == all) & (std.simd.u32x8.load_slice(s.id, area * 3 + at) == all)
+            let out = py * s.w + px
+            let ray = line.add(step.scale(px.to_f32() + 0.5 - cx))
+            if first < BODY_ID && std.simd.boolx8.all(same) && px + 8 <= s.w {
+                if first == 0 {
+                    for i in 0..8u64 { s.put(out + i, world.sky_at(ray.add(step.scale(i.to_f32())).normalized())) }
+                    continue
+                }
+                let f: view Face = world.faces[(first - 1).to_u64()]
+                let near = s.near_shades(world, f, cam.eye.add(ray.add(step.scale(3.5)).scale(1.0 / s.z[at + 3])), 6.0 * inv / s.z[at + 3])
+                for i in 0..8u64 {
+                    let z = 1.0 / face_z(f, cam.eye, ray)
+                    s.put(out + i, s.face_light(world, scene, f, cam.eye.add(ray.scale(z)), z, near))
+                    ray = ray.add(step)
+                }
+                continue
+            }
+            for i in 0..8u64 {
+                if px + i >= s.w { break }
+                let ids: [u32; 4] = [s.id[at + i], s.id[area + at + i], s.id[area * 2 + at + i], s.id[area * 3 + at + i]]
+                let c = s.surface(world, people, scene, ids[0], ray, px + i, py)
+                if ids[1] != ids[0] || ids[2] != ids[0] || ids[3] != ids[0] {
+                    // Bright and dark surfaces count alike on an edge, or it would look jagged.
+                    let sum = tame(c)
+                    let last: [simd<f32, 4>; 4] = [sum; 4]
+                    for k in 1..4u64 {
+                        last[k] = if ids[k] == ids[0] { last[0] } else if k > 1 && ids[k] == ids[1] { last[1] } else if k > 2 && ids[k] == ids[2] { last[2] } else { tame(s.surface(world, people, scene, ids[k], ray, px + i, py)) }
+                        sum = sum + last[k]
+                    }
+                    sum = sum * std.simd.f32x4.splat(0.25)
+                    let most = std.simd.f32x4.reduce_max(sum).min(0.98)
+                    c = sum * std.simd.f32x4.splat(1.0 / (1.0 - most))
+                }
+                s.put(out + i, c)
+                ray = ray.add(step)
+            }
+        }
+    }
+    for n in 0..s.glint_bins[bin].len() { s.add_glint(s.glints[s.glint_bins[bin][n].to_u64()], tx * TILE, ty * TILE) }
+}
+
+@inline
+priv fn tame(c: simd<f32, 4>) -> simd<f32, 4> { c * std.simd.f32x4.splat(1.0 / (1.0 + std.simd.f32x4.reduce_max(c).max(0.0))) }
+
+@inline
+priv fn Studio.put(mut s: Studio, i: u64, c: simd<f32, 4>) {
+    s.red[i] = std.simd.f32x4.lane(c, 0)
+    s.green[i] = std.simd.f32x4.lane(c, 1)
+    s.blue[i] = std.simd.f32x4.lane(c, 2)
+}
+
+/// One over the distance along a ray to a rectangle's plane.
+@inline
+priv fn face_z(f: Face, eye: Vec3, ray: Vec3) -> f32 {
+    match f.axis { 0 => ray.x / (f.plane - eye.x), 1 => ray.y / (f.plane - eye.y), _ => ray.z / (f.plane - eye.z) }
+}
+
+priv fn Studio.surface(s: Studio, world: World, people: Vec<Person>, scene: Scene, id: u32, ray: Vec3, px: u64, py: u64) -> simd<f32, 4> {
+    if id == 0 { return world.sky_at(ray.normalized()) }
+    if id >= BODY_ID { return s.body_light(people, scene, (id - BODY_ID).to_u64(), ray, px.to_f32() + 0.5, py.to_f32() + 0.5) }
+    let f: view Face = world.faces[(id - 1).to_u64()]
+    // Beside the edge the ray may miss the plane.
+    let z = 1.0 / face_z(f, scene.cam.eye, ray).max(0.001)
+    let p = scene.cam.eye.add(ray.scale(z))
+    s.face_light(world, scene, f, p, z, s.near_shades(world, f, p, 0.0))
+}
+
+@inline
+priv fn color4(c: Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([c.x, c.y, c.z, 0.0]) }
+
+const FOG: Vec3 = Vec3 { x: 0.485, y: 0.451, z: 0.418 }
+
+/// Haze: how much of a color is left at a distance.
+@inline
+priv fn clear_at(density: f32, z: f32) -> f32 {
+    let x = density * z * density * z
+    1.0 / (1.0 + x + x * x * 0.5)
+}
+
+/// Which bodies may shade a place, one bit each. `room` is how far around it to look.
+@inline
+priv fn Studio.near_shades(s: Studio, world: World, f: Face, p: Vec3, room: f32) -> u32 {
+    let bits: u32 = 0
+    if f.cover == .Glow || f.cover == .Facade { return 0 }
+    for i in 0..s.shades.len() {
+        let d = p.sub(s.shades[i].center)
+        let t = d.dot(SUN)
+        let across = d.sub(SUN.scale(t))
+        let r = 1.5 + room
+        if s.shades[i].on && across.dot(across) < r * r && t < 1.6 + room { bits |= 1 << i.to_u32() }
+    }
+    bits
+}
+
+@inline
+@overflow(wrap)
+priv fn Studio.face_light(s: Studio, world: World, scene: Scene, f: Face, p: Vec3, z: f32, near: u32) -> simd<f32, 4> {
+    let (u, v) = match f.axis { 0 => (p.z, p.y), 1 => (p.x, p.z), _ => (p.x, p.y) }
+    let keep = clear_at(scene.fog, z)
+    if f.cover == .Glow { return color4(f.color.scale(GLOW * keep)) }
+    let light = lookup4(world.light, f.light, f.nu, f.nv, (u - f.u0) * f.ku, (v - f.v0) * f.kv)
+    let eye = scene.cam.eye
+    let away = (match f.axis { 0 => p.x - eye.x, 1 => p.y - eye.y, _ => p.z - eye.z }).abs() / z
+    let texel: u64 = 0x00ff00ff00ff00ff
+    if f.cover != .Plain {
+        // Pixels of the picture under one pixel of the film.
+        let dense: f32 = match f.cover { .Concrete => 256.0, .Floor => FLOOR_FINE, .Facade => 64.0, _ => 512.0 / (f.u1 - f.u0) }
+        let foot = z / scene.cam.focal * dense / away.max(0.03).sqrt() * 1.3
+        let level = if foot <= 1.0 { 0 } else { (foot.to_bits() >> 23) - 127 }
+        texel = match f.cover {
+            .Concrete => world.paint[0].at(u * 256.0, v * 256.0, level),
+            .Floor => world.paint[4].at(u * FLOOR_FINE, v * FLOOR_FINE, level),
+            .Facade => world.paint[3].at(u * 64.0, v * 64.0, level),
+            _ => {
+                // The label reads from left to right on every side.
+                let flip = (f.axis == 0) != f.front
+                let a = (u - f.u0) / (f.u1 - f.u0)
+                let which: u64 = if f.cover == .Crate { 1 } else { 2 }
+                world.paint[which].at((if flip { 1.0 - a } else { a }) * 512.0, (v - f.v0) / (f.v1 - f.v0) * 512.0, level)
+            },
+        }
+    }
+    let glow: f32 = 0.0
+    let color = f.color
+    if f.cover == .Energy {
+        glow = ((texel >> 48) & 255).to_f32() / 255.0
+        color = vec3(1.0, 1.0, 1.0)
+    }
+    let r = LINEAR[texel & 255] * color.x
+    let g = LINEAR[(texel >> 32) & 255] * color.y
+    let b = LINEAR[(texel >> 16) & 255] * color.z
+    let e = light
+    if near != 0 { e = s.shaded(scene, f, p, light, near) }
+    for l in scene.flashes {
+        let to = l.from_.sub(p)
+        let d2 = to.dot(to)
+        if d2 < l.size * l.size { e = e + color4(l.color.scale(lamp_strength(d2.sqrt(), l.size) * (to.dot(f.normal()) / d2.sqrt()).max(0.0))) }
+    }
+    let c = e * std.simd.f32x4.from_array([r, g, b, 0.0])
+    if f.axis == 1 && f.plane < 0.5 {
+        // A smooth floor mirrors a little of the sky when seen at an angle.
+        let graze = 1.0 - away
+        let g2 = graze * graze
+        c = c + e * std.simd.f32x4.from_array([0.075, 0.085, 0.1, 0.0]) * std.simd.f32x4.splat(g2 * g2)
+        for ring in scene.rings {
+            let d = ((p.x - ring.at.x) * (p.x - ring.at.x) + (p.z - ring.at.z) * (p.z - ring.at.z)).sqrt()
+            let edge = ((d - ring.radius).abs() - ring.width * 0.5) * scene.cam.focal / z * away.max(0.15)
+            if edge < 0.5 { c = c + color4(ring.color.scale((0.5 - edge).min(1.0))) }
+        }
+    }
+    if glow > 0.0 { c = c + color4(f.color.scale(glow * GLOW * 1.15)) }
+    c * std.simd.f32x4.splat(keep) + color4(FOG.scale(1.0 - keep))
+}
+
+/// Takes away the sunlight that bodies catch, and some of the rest right beside them.
+@overflow(wrap)
+priv fn Studio.shaded(s: Studio, scene: Scene, f: Face, p: Vec3, light: simd<f32, 4>, near: u32) -> simd<f32, 4> {
+    let sun = std.simd.f32x4.lane(light, 3)
+    let lost: f32 = 0.0
+    let open: f32 = 1.0
+    for i in 0..s.shades.len() {
+        if near & (1 << i.to_u32()) == 0 { continue }
+        let sh: view Shade = s.shades[i]
+        let d = p.sub(sh.center)
+        if sun > 0.01 && d.dot(SUN) < 0.5 { lost = lost.max(sh.outline(d)) }
+        let away = (d.x * d.x + d.z * d.z) + (d.y + 0.9) * (d.y + 0.9) * 2.0
+        if away < 0.8 { open *= 1.0 - 0.55 * (1.0 - away / 0.8) * (1.0 - away / 0.8) }
+    }
+    if lost == 0.0 && open == 1.0 { return light }
+    let direct = color4(SUN_LIGHT.scale(sun))
+    (light - direct) * std.simd.f32x4.splat(open) + direct * std.simd.f32x4.splat(1.0 - lost)
+}
+
+const SHADE_SIDE: Vec3 = Vec3 { x: 0.745_354_9, y: 0.0, z: 0.666_885_8 }
+const SHADE_UP: Vec3 = Vec3 { x: 0.446_770_4, y: 0.742_422_5, z: -0.499_338_7 }
+
+/// Where a place beside a body's middle lies in its shadow picture.
+@inline
+priv fn shade_xy(d: Vec3) -> (f32, f32) {
+    let k = SHADE_N.to_f32() / (2.0 * SHADE_REACH)
+    ((d.dot(SHADE_SIDE) + SHADE_REACH) * k - 0.5, (d.dot(SHADE_UP) + SHADE_REACH) * k - 0.5)
+}
+
+@inline
+priv fn Shade.outline(sh: Shade, d: Vec3) -> f32 {
+    let (x, y) = shade_xy(d)
+    let top = (SHADE_N - 2).to_f32()
+    if x < 0.0 || y < 0.0 || x >= top || y >= top { return 0.0 }
+    let i = y.to_u64() * SHADE_N + x.to_u64()
+    let (tx, ty) = (x - x.floor(), y - y.floor())
+    mix(mix(sh.soft[i], sh.soft[i + 1], tx), mix(sh.soft[i + SHADE_N], sh.soft[i + SHADE_N + 1], tx), ty)
+}
+
+/// How much sun gets past the body's own parts.
+@inline
+priv fn Shade.own(sh: Shade, d: Vec3) -> f32 {
+    let (x, y) = shade_xy(d)
+    let top = (SHADE_N - 2).to_f32()
+    if x < 0.0 || y < 0.0 || x >= top || y >= top { return 1.0 }
+    let i = y.to_u64() * SHADE_N + x.to_u64()
+    let (tx, ty) = (x - x.floor(), y - y.floor())
+    let t = d.dot(SUN) + 0.035
+    let lit = [i, i + 1, i + SHADE_N, i + SHADE_N + 1]
+    let a: f32 = if sh.depth[lit[0]] > t { 0.0 } else { 1.0 }
+    let b: f32 = if sh.depth[lit[1]] > t { 0.0 } else { 1.0 }
+    let c: f32 = if sh.depth[lit[2]] > t { 0.0 } else { 1.0 }
+    let e: f32 = if sh.depth[lit[3]] > t { 0.0 } else { 1.0 }
+    mix(mix(a, b, tx), mix(c, e, tx), ty)
+}
+
+/// Looks at every body from the sun.
+@overflow(wrap)
+priv fn Studio.cast_shades(mut s: Studio, world: World, people: Vec<Person>, scene: Scene) {
+    while s.shades.len() < scene.bodies.len() { s.shades.push(Shade { center: ZERO, depth: Vec.filled(SHADE_N * SHADE_N, -9.0), soft: Vec.filled(SHADE_N * SHADE_N, 0.0), sun_boxes: [], ambient: ZERO, on: false }) }
+    for i in 0..s.shades.len() {
+        let sh = move std.mem.replace(mut s.shades[i], Shade { center: ZERO, depth: [], soft: [], sun_boxes: [], ambient: ZERO, on: false })
+        sh.on = i < scene.bodies.len() && !scene.bodies[i].hidden
+        if sh.on {
+            let b: view Body = scene.bodies[i]
+            sh.center = b.at.add(vec3(0.0, 0.9, 0.0))
+            sh.ambient = world.light_on_floor(b.at)
+            sh.sun_boxes.clear()
+            let inv = vec3(1.0 / SUN.x, 1.0 / SUN.y, 1.0 / SUN.z)
+            for x in world.map.boxes { if through(FilmBox { lo: x.lo.sub(vec3(1.2, 1.2, 1.2)), hi: x.hi.add(vec3(1.2, 1.2, 1.2)), ..x }, sh.center, inv, 40.0) > 0.0 { sh.sun_boxes.push(x) } }
+            // One's own body isn't drawn, and its arms float in front of the eyes.
+            sh.on = !b.own
+            if sh.on { sh.draw(people[b.person], b) }
+        }
+        s.shades[i] = move sh
+    }
+}
+
+/// The soft light on the floor below a place, without the sun.
+priv fn World.light_on_floor(w: World, p: Vec3) -> Vec3 {
+    for f in w.faces {
+        if f.cover != .Floor || p.x < f.u0 || p.x > f.u1 || p.z < f.v0 || p.z > f.v1 { continue }
+        let c = lookup4(w.light, f.light, f.nu, f.nv, (p.x - f.u0) * f.ku, (p.z - f.v0) * f.kv)
+        let all = vec3(std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(c, 1), std.simd.f32x4.lane(c, 2))
+        return all.sub(SUN_LIGHT.scale(std.simd.f32x4.lane(c, 3)))
+    }
+    vec3(0.45, 0.45, 0.46)
+}
+
+@overflow(wrap)
+priv fn Shade.draw(mut sh: Shade, person: Person, b: Body) {
+    for i in 0..sh.depth.len() { sh.depth[i] = -9.0 }
+    for i in 0..person.bones.len() { sh.draw_mesh(person.bones[i].levels[1], b.pose.bones[i]) }
+    sh.draw_mesh(person.guns[b.gun].bone.levels[1], b.pose.gun)
+    if !b.pose.cloak.is_empty() { sh.draw_mesh(Mesh { corners: b.pose.cloak.clone(), facets: cloak_facets(0) }, Place {}) }
+    // Twice a three-by-three average.
+    let hard: Vec<f32> = [if d > -8.0 { 1.0 } else { 0.0 } for d in sh.depth]
+    for _ in 0..2 {
+        for y in 1..SHADE_N - 1 {
+            for x in 1..SHADE_N - 1 {
+                let i = y * SHADE_N + x
+                sh.soft[i] = (hard[i - 1] + hard[i] + hard[i + 1] + hard[i - SHADE_N] + hard[i + SHADE_N] + hard[i - SHADE_N - 1] + hard[i - SHADE_N + 1] + hard[i + SHADE_N - 1] + hard[i + SHADE_N + 1]) / 9.0
+            }
+        }
+        for i in 0..hard.len() { hard[i] = sh.soft[i] }
+    }
+}
+
+@overflow(wrap)
+priv fn Shade.draw_mesh(mut sh: Shade, mesh: Mesh, place: Place) {
+    let pts: Vec<Vec3> = Vec.with_capacity(mesh.corners.len())
+    for c in mesh.corners {
+        let d = place.apply(c.at).sub(sh.center)
+        let (x, y) = shade_xy(d)
+        pts.push(vec3(x, y, d.dot(SUN)))
+    }
+    let top = (SHADE_N - 2).to_f32()
+    for f in mesh.facets {
+        let (a, b, c) = (pts[f.a.to_u64()], pts[f.b.to_u64()], pts[f.c.to_u64()])
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if area.abs() < 0.0001 { continue }
+        let (x0, x1) = (a.x.min(b.x).min(c.x).ceil().max(1.0), a.x.max(b.x).max(c.x).floor().min(top))
+        let (y0, y1) = (a.y.min(b.y).min(c.y).ceil().max(1.0), a.y.max(b.y).max(c.y).floor().min(top))
+        let k = 1.0 / area
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                let u = ((c.x - b.x) * (y - b.y) - (c.y - b.y) * (x - b.x)) * k
+                let v = ((a.x - c.x) * (y - c.y) - (a.y - c.y) * (x - c.x)) * k
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    let d = a.z * u + b.z * v + c.z * (1.0 - u - v)
+                    let i = y.to_u64() * SHADE_N + x.to_u64()
+                    if d > sh.depth[i] { sh.depth[i] = d }
+                }
+                x += 1.0
+            }
+            y += 1.0
+        }
+    }
+}
+
+/// Soft noise in space, for worn paint and folded cloth.
+@inline
+@overflow(wrap)
+priv fn cloud3(p: Vec3) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor())
+    let (tx, ty, tz) = (smooth(p.x - fx), smooth(p.y - fy), smooth(p.z - fz))
+    let (x, y, z) = (fx.to_i32(), fy.to_i32() + fz.to_i32() * 57, fz.to_i32())
+    let a = mix(mix(grain(x, y, 5), grain(x + 1, y, 5), tx), mix(grain(x, y + 1, 5), grain(x + 1, y + 1, 5), tx), ty)
+    let b = mix(mix(grain(x, y + 57, 5), grain(x + 1, y + 57, 5), tx), mix(grain(x, y + 58, 5), grain(x + 1, y + 58, 5), tx), ty)
+    mix(a, b, tz)
+}
+
+/// The light on a body.
+@overflow(wrap)
+priv fn Studio.body_light(s: Studio, people: Vec<Person>, scene: Scene, id: u64, ray: Vec3, x: f32, y: f32) -> simd<f32, 4> {
+    let t = s.patches[id]
+    let shape = s.shapes_line(id)
+    let (a, b, c) = (s.seen[t.a.to_u64()], s.seen[t.b.to_u64()], s.seen[t.c.to_u64()])
+    let wa = (s.lines[shape].at(x, y)).clamp(0.0, 1.0) * a.z
+    let wb = (s.lines[shape + 1].at(x, y)).clamp(0.0, 1.0) * b.z
+    let wc = (s.lines[shape + 2].at(x, y)).clamp(0.0, 1.0) * c.z
+    let z = 1.0 / (wa + wb + wc).max(0.00001)
+    let p = scene.cam.eye.add(ray.scale(z * (wa / a.z + wb / b.z + wc / c.z).max(0.001)))
+    let n = a.normal.scale(wa).add(b.normal.scale(wb)).add(c.normal.scale(wc)).normalized()
+    let body: view Body = scene.bodies[t.body.to_u64()]
+    let finish = people[body.person].finishes[t.finish.to_u64()]
+    let keep = clear_at(scene.fog, z)
+    if finish.skin == .Glow { return color4(finish.color.scale(2.6 * keep).add(FOG.scale(1.0 - keep))) }
+    let v = ray.scale(-1.0).normalized()
+    if finish.skin == .Hood && n.dot(v) < 0.0 { n = n.scale(-1.0) }
+
+    let local = s.bones[t.bone.to_u64()].turn.back(p.sub(s.bones[t.bone.to_u64()].at))
+    let color = finish.color
+    // How rough, how mirror-like, and how much the surroundings show in it.
+    let (rough, shine, mirror): (f32, f32, f32) = match finish.skin { .Skin => (0.6, 0.04, 0.5), .Cloth | .Hood => (0.86, 0.03, 0.35), .Plate => (0.42, 0.07, 0.8), .Metal => (0.32, 0.35, 1.0), .Gloss => (0.2, 0.1, 1.3), _ => (0.1, 0.08, 1.0) }
+    let fine = scene.cam.focal / z
+    match finish.skin {
+        .Cloth | .Hood => {
+            if fine > 90.0 {
+                color = color.scale((0.76 + 0.34 * cloud3(vec3(local.x * 26.0, local.y * 13.0, local.z * 26.0))) * mix(0.8, 1.08, std.f32.smoothstep(0.42, 0.52, cloud3(local.scale(15.0).add(vec3(7.0, 7.0, 7.0))))))
+            } else { color = color.scale(0.9) }
+        },
+        .Plate | .Gloss => {
+            if fine > 90.0 {
+                let dirt = cloud3(local.scale(22.0)) * 0.6 + cloud3(local.scale(71.0)) * 0.4
+                color = color.scale(0.74 + 0.42 * dirt)
+                rough = (rough + (dirt - 0.5) * 0.3).clamp(0.08, 1.0)
+            } else { color = color.scale(0.94) }
+        },
+        .Glass => color = color.scale(0.55),
+        _ => {},
+    }
+
+    let sh: view Shade = s.shades[t.body.to_u64()]
+    let facing = n.dot(SUN)
+    let sun: f32 = 0.0
+    if facing > 0.0 {
+        sun = 1.0
+        let inv = vec3(1.0 / SUN.x, 1.0 / SUN.y, 1.0 / SUN.z)
+        // The edge of a wall's shadow is as soft as the way through the wall is short.
+        for w in sh.sun_boxes { sun = sun.min(1.0 - (through(w, p, inv, 60.0) / 0.12).clamp(0.0, 1.0)) }
+        if sun > 0.0 && sh.on { sun *= sh.own(p.sub(sh.center).add(n.scale(0.012))) }
+    }
+    let up = n.y * 0.5 + 0.5
+    let low = ((p.y - body.at.y) / 0.9).clamp(0.0, 1.0)
+    let soft = sh.ambient.scale((0.42 + 0.7 * up) * (0.7 + 0.3 * low)).add(vec3(0.1, 0.09, 0.08))
+    let e = soft.add(SUN_LIGHT.scale(facing.max(0.0) * sun))
+    for l in scene.flashes {
+        let to = l.from_.sub(p)
+        let d2 = to.dot(to)
+        if d2 < l.size * l.size { e = e.add(l.color.scale(lamp_strength(d2.sqrt(), l.size) * (to.dot(n) / d2.sqrt().max(0.05) * 0.8 + 0.2).max(0.0))) }
+    }
+    let out = vec3(color.x * e.x, color.y * e.y, color.z * e.z)
+
+    // The sun's reflection, and the sky's.
+    let nv = n.dot(v).max(0.02)
+    let edge = (1.0 - nv) * (1.0 - nv)
+    let fresnel = shine + (1.0 - shine) * edge * edge * (1.0 - nv) * (1.0 - rough * 0.7)
+    let tint = if finish.skin == .Metal { color.scale(2.2).add(vec3(0.12, 0.12, 0.12)) } else { vec3(1.0, 1.0, 1.0) }
+    let r = n.scale(2.0 * n.dot(v)).sub(v)
+    let around = vec3(0.24, 0.22, 0.2).lerp(vec3(0.72, 0.74, 0.8), std.f32.smoothstep(-0.25 - rough * 0.4, 0.25 + rough * 0.5, r.y))
+    let k = fresnel * mirror * (sh.ambient.y * 1.7).min(1.0)
+    out = out.add(vec3(around.x * tint.x, around.y * tint.y, around.z * tint.z).scale(k))
+    if sun > 0.0 {
+        let h = SUN.add(v).normalized()
+        let a2 = rough * rough * rough * rough
+        let nh = n.dot(h).max(0.0)
+        let d = nh * nh * (a2 - 1.0) + 1.0
+        let spec = (a2 / (d * d) * 0.25 * (shine + 0.02) / (nv * 0.6 + 0.4)).min(6.0) * facing * sun
+        out = out.add(vec3(SUN_LIGHT.x * tint.x, SUN_LIGHT.y * tint.y, SUN_LIGHT.z * tint.z).scale(spec))
+    }
+    // A thin light edge keeps people apart from the walls behind them.
+    if !body.own { out = out.add(vec3(0.5, 0.55, 0.62).scale(edge * edge * 0.22 * (0.4 + up))) }
+    color4(out.scale(keep).add(FOG.scale(1.0 - keep)))
+}
+
+/// A triangle's lines come three at a time, in the order of the triangles.
+@inline
+@overflow(wrap)
+priv fn Studio.shapes_line(s: Studio, id: u64) -> u64 { id * 3 }
+
+@overflow(wrap)
+priv fn Studio.add_glint(mut s: Studio, g: Glint, left: u64, top: u64) {
+    let (dx, dy) = (g.bx - g.ax, g.by - g.ay)
+    let len2 = (dx * dx + dy * dy).max(0.0001)
+    let x0 = (g.ax.min(g.bx) - g.r).max(left.to_f32()).to_u64()
+    let x1 = std.num.min((g.ax.max(g.bx) + g.r).max(0.0).to_u64() + 1, std.num.min(left + TILE, s.w))
+    let y0 = (g.ay.min(g.by) - g.r).max(top.to_f32()).to_u64()
+    let y1 = std.num.min((g.ay.max(g.by) + g.r).max(0.0).to_u64() + 1, std.num.min(top + TILE, s.h))
+    for y in y0..std.num.max(y0, y1) {
+        for x in x0..std.num.max(x0, x1) {
+            let (px, py) = (x.to_f32() + 0.5 - g.ax, y.to_f32() + 0.5 - g.ay)
+            let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0)
+            let (ox, oy) = (px - dx * t, py - dy * t)
+            let r = g.r * (g.za + (g.zb - g.za) * t) / g.za.max(g.zb)
+            let d = (ox * ox + oy * oy).sqrt() / (if g.star > 0.0 { g.r } else { r.max(1.3) })
+            if d >= 1.0 { continue }
+            let z = g.za + (g.zb - g.za) * t
+            if z * 1.03 < s.z[(y - top) * TILE + x - left] { continue }
+            let k = (1.0 - d) * (1.0 - d)
+            if g.star > 0.0 {
+                let ray = (py.atan2(px) * 3.5 + g.star * 7.0).cos().abs()
+                let long = 0.3 + 0.7 * ray * ray * ray * ray
+                k = (1.0 - d / long).max(0.0)
+                k = k * k * 1.6 + (1.0 - d) * (1.0 - d) * 0.12
+            }
+            let i = y * s.w + x
+            s.red[i] += g.color.x * k
+            s.green[i] += g.color.y * k
+            s.blue[i] += g.color.z * k
+        }
+    }
+}
+
+/// Adds the glow around bright things, and turns light into the colors of a screen.
+priv fn Studio.finish(mut s: Studio) {
+    s.make_bloom()
+    let (bw, bh) = (s.w / 4, s.h / 4)
+    let (cw, ch) = (s.w / 16, s.h / 16)
+    let row: Vec<f32> = Vec.filled(s.w * 3 + 24, 0.0)
+    for y in 0..s.h {
+        blend_rows(mut row, s.w, s.bloom, bw, bh, y, 4.0, 0.3, true)
+        blend_rows(mut row, s.w, s.bloom2, cw, ch, y, 16.0, 0.22, false)
+        s.tone_row(row, y)
+    }
+}
+
+/// Stretches one row of a small picture over a row of the film.
+@overflow(wrap)
+priv fn blend_rows(mut row: Vec<f32>, w: u64, small: Vec<f32>, bw: u64, bh: u64, y: u64, scale: f32, strength: f32, fresh: bool) {
+    let fy = ((y.to_f32() + 0.5) / scale - 0.5).clamp(0.0, (bh - 1).to_f32() - 0.001)
+    let j = fy.to_u64()
+    let ty = std.simd.f32x4.splat(fy - j.to_f32())
+    let k = std.simd.f32x4.splat(strength)
+    let n = scale.to_u64()
+    let get = j * bw * 4
+    let last = (std.simd.f32x4.load_slice(small, get) * (std.simd.f32x4.splat(1.0) - ty) + std.simd.f32x4.load_slice(small, get + bw * 4) * ty) * k
+    let x: u64 = 0
+    // From the middle of one small pixel to the middle of the next.
+    for i in 0..bw + 1 {
+        let c = std.num.min(i, bw - 1)
+        let next = (std.simd.f32x4.load_slice(small, get + c * 4) * (std.simd.f32x4.splat(1.0) - ty) + std.simd.f32x4.load_slice(small, get + bw * 4 + c * 4) * ty) * k
+        let from_ = if i == 0 { n / 2 } else { 0 }
+        let step = (next - last) * std.simd.f32x4.splat(1.0 / scale)
+        let v = last + step * std.simd.f32x4.splat(from_.to_f32() + 0.5)
+        for _ in from_..n {
+            if x >= w { break }
+            let a = std.simd.f32x4.to_array(v)
+            if fresh {
+                row[x] = a[0]
+                row[w + 8 + x] = a[1]
+                row[w * 2 + 16 + x] = a[2]
+            } else {
+                row[x] += a[0]
+                row[w + 8 + x] += a[1]
+                row[w * 2 + 16 + x] += a[2]
+            }
+            v = v + step
+            x += 1
+        }
+        last = next
+    }
+}
+
+@inline
+priv fn v8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Film-like contrast (the ACES curve), then the screen's own curve.
+@inline
+priv fn film_curve(x: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.clamp((x * (x + v8(0.0245786)) - v8(0.000090537)) / (x * (v8(0.983729) * x + v8(0.4329510)) + v8(0.238081)), 0.0, 1.0) }
+
+@inline
+priv fn screen_curve(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.sqrt(x)
+    let b = std.simd.f32x8.sqrt(a)
+    let c = std.simd.f32x8.sqrt(b)
+    std.simd.f32x8.clamp(v8(0.585122381) * a + v8(0.783140355) * b - v8(0.368262736) * c, 0.0, 1.0)
+}
+
+const EXPOSURE: f32 = 1.5
+
+@overflow(wrap)
+priv fn Studio.tone_row(mut s: Studio, glow: Vec<f32>, y: u64) {
+    let start = y * s.w
+    // A steady pattern smaller than one step of color hides the steps in the sky.
+    let dither = std.simd.f32x8.from_array(if y % 2 == 0 { [0.1, 0.6, 0.23, 0.73, 0.04, 0.54, 0.29, 0.79] } else { [0.85, 0.35, 0.98, 0.48, 0.91, 0.41, 0.66, 0.16] })
+    for g in 0..s.w / 8 {
+        let x = g * 8
+        let i = start + x
+        let r = (std.simd.f32x8.load_slice(s.red, i) + std.simd.f32x8.load_slice(glow, x)) * v8(EXPOSURE)
+        let gr = (std.simd.f32x8.load_slice(s.green, i) + std.simd.f32x8.load_slice(glow, s.w + 8 + x)) * v8(EXPOSURE)
+        let b = (std.simd.f32x8.load_slice(s.blue, i) + std.simd.f32x8.load_slice(glow, s.w * 2 + 16 + x)) * v8(EXPOSURE)
+        let a0 = film_curve(r * v8(0.59719) + gr * v8(0.35458) + b * v8(0.04823))
+        let a1 = film_curve(r * v8(0.076) + gr * v8(0.90834) + b * v8(0.01566))
+        let a2 = film_curve(r * v8(0.0284) + gr * v8(0.13383) + b * v8(0.83777))
+        let r2 = screen_curve(std.simd.f32x8.max(a0 * v8(1.60475) - a1 * v8(0.53108) - a2 * v8(0.07367), v8(0.0)))
+        let g2 = screen_curve(std.simd.f32x8.max(a1 * v8(1.10813) - a0 * v8(0.10208) - a2 * v8(0.00605), v8(0.0)))
+        let b2 = screen_curve(std.simd.f32x8.max(a2 * v8(1.07602) - a0 * v8(0.00327) - a1 * v8(0.07276), v8(0.0)))
+        let out = std.simd.f32x8.to_u32(r2 * v8(255.0) + dither) | (std.simd.f32x8.to_u32(g2 * v8(255.0) + dither) << std.simd.u32x8.splat(8)) | (std.simd.f32x8.to_u32(b2 * v8(255.0) + dither) << std.simd.u32x8.splat(16))
+        std.simd.u32x8.store_slice(out, mut s.px, i)
+    }
+}
+
+/// Keeps only what is brighter than white, small and blurred.
+@overflow(wrap)
+priv fn Studio.make_bloom(mut s: Studio) {
+    let (bw, bh) = (s.w / 4, s.h / 4)
+    for y in 0..bh {
+        for x in 0..bw {
+            let sum: [f32; 4] = [0.0; 4]
+            // Two of the four rows are enough.
+            for dy in [0u64, 2] {
+                let i = (y * 4 + dy) * s.w + x * 4
+                sum[0] += std.simd.f32x4.reduce_add(std.simd.f32x4.load_slice(s.red, i))
+                sum[1] += std.simd.f32x4.reduce_add(std.simd.f32x4.load_slice(s.green, i))
+                sum[2] += std.simd.f32x4.reduce_add(std.simd.f32x4.load_slice(s.blue, i))
+            }
+            let most = sum[0].max(sum[1]).max(sum[2]) * 0.125
+            let k = ((most - 0.95) / most.max(0.001)).max(0.0) * 0.125
+            let v = std.simd.f32x4.from_array(sum) * std.simd.f32x4.splat(k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.min(v, std.simd.f32x4.splat(6.0)), mut s.bloom, (y * bw + x) * 4)
+        }
+    }
+    let (cw, ch) = (s.w / 16, s.h / 16)
+    for y in 0..ch {
+        for x in 0..cw {
+            let sum = std.simd.f32x4.splat(0.0)
+            for dy in 0..4u64 { for dx in 0..4u64 { sum = sum + std.simd.f32x4.load_slice(s.bloom, ((std.num.min(y * 4 + dy, bh - 1)) * bw + x * 4 + dx) * 4) } }
+            std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(0.0625), mut s.bloom2, (y * cw + x) * 4)
+        }
+    }
+    blur4(mut s.bloom, bw, bh, 2)
+    blur4(mut s.bloom2, cw, ch, 2)
+}
+
+/// A wide, soft blur in two directions, `times` over.
+@overflow(wrap)
+priv fn blur4(mut px: Vec<f32>, w: u64, h: u64, times: u64) {
+    let line: Vec<f32> = Vec.filled((std.num.max(w, h) + 8) * 4, 0.0)
+    for _ in 0..times {
+        for y in 0..h { blur_line(mut px, mut line, y * w, 1, w) }
+        for x in 0..w { blur_line(mut px, mut line, x, w, h) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn blur_line(mut px: Vec<f32>, mut line: Vec<f32>, start: u64, step: u64, n: u64) {
+    for i in 0..n + 8 {
+        let j = std.num.min(if i < 4 { 0 } else { i - 4 }, n - 1)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(px, (start + j * step) * 4), mut line, i * 4)
+    }
+    let (k0, k1, k2, k3, k4) = (std.simd.f32x4.splat(0.2042), std.simd.f32x4.splat(0.1802), std.simd.f32x4.splat(0.1238), std.simd.f32x4.splat(0.0663), std.simd.f32x4.splat(0.0276))
+    for i in 0..n {
+        let c = (i + 4) * 4
+        let v = std.simd.f32x4.load_slice(line, c) * k0 + (std.simd.f32x4.load_slice(line, c - 4) + std.simd.f32x4.load_slice(line, c + 4)) * k1 + (std.simd.f32x4.load_slice(line, c - 8) + std.simd.f32x4.load_slice(line, c + 8)) * k2
+        v = v + (std.simd.f32x4.load_slice(line, c - 12) + std.simd.f32x4.load_slice(line, c + 12)) * k3 + (std.simd.f32x4.load_slice(line, c - 16) + std.simd.f32x4.load_slice(line, c + 16)) * k4
+        std.simd.f32x4.store_slice(v, mut px, (start + i * step) * 4)
+    }
+}
+
+/// The light of each of the 256 steps of a color.
+const LINEAR: [f32; 256] = [
+    0.000000, 0.000304, 0.000607, 0.000911, 0.001214, 0.001518, 0.001821, 0.002125, 0.002428, 0.002732, 0.003035, 0.003347,
+    0.003677, 0.004025, 0.004391, 0.004777, 0.005182, 0.005605, 0.006049, 0.006512, 0.006995, 0.007499, 0.008023, 0.008568,
+    0.009134, 0.009721, 0.010330, 0.010960, 0.011612, 0.012286, 0.012983, 0.013702, 0.014444, 0.015209, 0.015996, 0.016807,
+    0.017642, 0.018500, 0.019382, 0.020289, 0.021219, 0.022174, 0.023153, 0.024158, 0.025187, 0.026241, 0.027321, 0.028426,
+    0.029557, 0.030713, 0.031896, 0.033105, 0.034340, 0.035601, 0.036889, 0.038204, 0.039546, 0.040915, 0.042311, 0.043735,
+    0.045186, 0.046665, 0.048172, 0.049707, 0.051269, 0.052861, 0.054480, 0.056128, 0.057805, 0.059511, 0.061246, 0.063010,
+    0.064803, 0.066626, 0.068478, 0.070360, 0.072272, 0.074214, 0.076185, 0.078187, 0.080220, 0.082283, 0.084376, 0.086500,
+    0.088656, 0.090842, 0.093059, 0.095307, 0.097587, 0.099899, 0.102242, 0.104616, 0.107023, 0.109462, 0.111932, 0.114435,
+    0.116971, 0.119538, 0.122139, 0.124772, 0.127438, 0.130136, 0.132868, 0.135633, 0.138432, 0.141263, 0.144128, 0.147027,
+    0.149960, 0.152926, 0.155926, 0.158961, 0.162029, 0.165132, 0.168269, 0.171441, 0.174647, 0.177888, 0.181164, 0.184475,
+    0.187821, 0.191202, 0.194618, 0.198069, 0.201556, 0.205079, 0.208637, 0.212231, 0.215861, 0.219526, 0.223228, 0.226966,
+    0.230740, 0.234551, 0.238398, 0.242281, 0.246201, 0.250158, 0.254152, 0.258183, 0.262251, 0.266356, 0.270498, 0.274677,
+    0.278894, 0.283149, 0.287441, 0.291771, 0.296138, 0.300544, 0.304987, 0.309469, 0.313989, 0.318547, 0.323143, 0.327778,
+    0.332452, 0.337164, 0.341914, 0.346704, 0.351533, 0.356400, 0.361307, 0.366253, 0.371238, 0.376262, 0.381326, 0.386429,
+    0.391572, 0.396755, 0.401978, 0.407240, 0.412543, 0.417885, 0.423268, 0.428690, 0.434154, 0.439657, 0.445201, 0.450786,
+    0.456411, 0.462077, 0.467784, 0.473531, 0.479320, 0.485150, 0.491021, 0.496933, 0.502886, 0.508881, 0.514918, 0.520996,
+    0.527115, 0.533276, 0.539479, 0.545724, 0.552011, 0.558340, 0.564712, 0.571125, 0.577580, 0.584078, 0.590619, 0.597202,
+    0.603827, 0.610496, 0.617207, 0.623960, 0.630757, 0.637597, 0.644480, 0.651406, 0.658375, 0.665387, 0.672443, 0.679542,
+    0.686685, 0.693872, 0.701102, 0.708376, 0.715694, 0.723055, 0.730461, 0.737910, 0.745404, 0.752942, 0.760525, 0.768151,
+    0.775822, 0.783538, 0.791298, 0.799103, 0.806952, 0.814847, 0.822786, 0.830770, 0.838799, 0.846873, 0.854993, 0.863157,
+    0.871367, 0.879622, 0.887923, 0.896269, 0.904661, 0.913099, 0.921582, 0.930111, 0.938686, 0.947307, 0.955973, 0.964686,
+    0.973445, 0.982251, 0.991102, 1.000000
+]

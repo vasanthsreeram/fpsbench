@@ -64,6 +64,16 @@ For live matches, `scripts/intent_bridge.py` turns a model's answers into plans 
 It lists every match under `runs/` that was played with `--replay`. `--stream-port 8080` shows a running match in
 the browser, and `--broadcast` records 1080p.
 
+## Make a video
+
+    ./build/fpsbench film runs/live/d1-omni-2b/seed2/replay.json --out-file match.mp4
+
+This draws any replay as a 1080p video at 60 pictures a second, in Blood, and hands the pictures to
+`ffmpeg`. In a match it follows the player that a model controls, and on the range it looks through
+its eyes. It draws about 75 pictures a second on a MacBook (M5) with all cores. To keep a laptop
+cool, start it with `taskpolicy -b`, which takes about six times as long. Run it from this folder, so
+that it finds the portraits.
+
 ## Speed
 
 Against the Rust version, on the same MacBook (M5), the middle of five runs:
@@ -78,7 +88,7 @@ Against the Rust version, on the same MacBook (M5), the middle of five runs:
 
 ## Checks
 
-    blood test                                             14 tests
+    blood test                                             17 tests
     tools/compare.py RUST_BINARY BLOOD_BINARY              112 matches against the original in Rust
     tools/compare_models.py RUST_BINARY BLOOD_BINARY       what models are asked, against the original
 
