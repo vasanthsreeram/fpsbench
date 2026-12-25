@@ -1,6 +1,8 @@
 import { createEffect, createMemo, createSignal, onMount, onCleanup, For, Index, Show } from 'solid-js';
 import { createArenaEngine, cssColor } from './arena3d';
 import Method, { SECTIONS } from './Method';
+import Info, { settingsOf } from './Info';
+import { mirror } from './mirror';
 
 const CAMERAS = [
   ['director', 'Chase'],
@@ -46,6 +48,14 @@ async function load(url) {
   if (!res.ok) throw new Error(`the server answered ${res.status}`);
   return res.json();
 }
+/* Two ways to answer that test different things, so each has its own ranking. A tab in this list gets the switch when it
+   has rounds of both. */
+const TWO_WAYS = ['still'];
+const METHODS = {
+  angles: ['Angles', 'Does it know how far to turn? This tests a sense of the real space.'],
+  coordinates: ['Coordinates', 'Can it point at the place where it sees the target in the picture?']
+};
+const methodOf = (row) => (row.result.players.at(-1)?.input?.includes('coordinates') ? 'coordinates' : 'angles');
 const isLocal = (id) => /^(LiquidAI|mlx-community)\//.test(id);
 const seconds = (ms) => (ms <= 0 ? 'no time' : ms < 95 ? `${ms.toFixed(0)} ms` : `${(ms / 1000).toFixed(ms < 9950 ? 1 : 0)} s`);
 const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
@@ -81,6 +91,7 @@ export default function App() {
   const [board, setBoard] = createSignal(null);
   const [tab, setTab] = createSignal(['matches', 'range', 'still'].includes(query.get('tab')) ? query.get('tab') : 'aim');
   const [reading, setReading] = createSignal(query.get('tab') === 'method'); // The page "How it works"
+  const [method, setMethod] = createSignal(query.get('answer') === 'coordinates' ? 'coordinates' : 'angles');
   const [pick, setPick] = createSignal(null); // { name, url }
   const [replay, setReplay] = createSignal(null);
   const [problem, setProblem] = createSignal('');
@@ -93,7 +104,9 @@ export default function App() {
   const [focus, setFocus] = createSignal(0);
 
   const kind = () => (tab() === 'matches' ? 'range' : tab());
-  const models = createMemo(() => (board() ? rangeModels(board()[kind()] || [], `/api/${kind()}`) : []));
+  const rounds = () => board()?.[kind()] || [];
+  const split = createMemo(() => TWO_WAYS.includes(kind()) && new Set(rounds().map(methodOf)).size > 1);
+  const models = createMemo(() => rangeModels(split() ? rounds().filter((r) => methodOf(r) === method()) : rounds(), `/api/${kind()}`));
   const robots = createMemo(() => {
     const first = board()?.[kind()]?.[0]?.result.players || [];
     return (kind() === 'range' ? ROBOTS : AIM_ROBOTS).map(([run, name], i) => ({ name, url: `/api/${kind()}/${run}`, ...(first[i] ? { hits: first[i].hits } : {}) }));
@@ -113,6 +126,7 @@ export default function App() {
     try {
       const data = await load(url);
       if (mine !== asked) return; // Somebody picked another one meanwhile.
+      if (data.calls) mirror(data);
       setReplay(data);
       setTime((lastTime = 0));
       engine.loadReplay(data);
@@ -121,7 +135,7 @@ export default function App() {
       look('pov');
       if (!playing()) toggle();
       if (reading()) engine.setPlaying(false);
-      else history.replaceState(null, '', `?tab=${tab()}&watch=${encodeURIComponent(url)}`);
+      else history.replaceState(null, '', `?tab=${tab()}${split() && method() === 'coordinates' ? '&answer=coordinates' : ''}&watch=${encodeURIComponent(url)}`);
     } catch (e) {
       if (mine === asked) setProblem(`This run could not be loaded: ${e.message}.`);
     } finally {
@@ -164,9 +178,14 @@ export default function App() {
     const url = query.get('watch');
     if (url && url === pick()?.url && which === tab()) return;
     setTab(which);
+    // The round in the address decides, and without one the way to answer that is in it.
+    const row = rounds().find((r) => `/api/${kind()}/${r.run}` === url);
+    setMethod(row ? methodOf(row) : query.get('answer') === 'coordinates' && !robots().some((r) => r.url === url) ? 'coordinates' : 'angles');
     const run = models().flatMap((m) => m.runs.map((r) => [m, r])).find(([, r]) => r.url === url);
     const f = fighters().find((x) => x.seeds.some((s) => url === `/runs/${s}/replay.json`));
+    const robot = robots().find((r) => r.url === url);
     if (run) watchRun(...run);
+    else if (robot) watch(robot.name, url);
     else if (f) watch(f.name, url);
     else open(which);
   }
@@ -182,6 +201,13 @@ export default function App() {
       const f = fighters().find((x) => !x.base && x.seeds.length) || fighters()[0];
       if (f) watchMatch(f, f.seeds[0]);
     }
+  }
+  /** The other way to answer: the same model there, or the best one. */
+  function answerIn(way) {
+    if (way === method()) return;
+    setMethod(way);
+    const m = models().find((x) => x.name === pick()?.name) || models()[0];
+    if (m) watchRun(m, m.runs[0]);
   }
   function look(c) {
     setCam(c);
@@ -215,6 +241,14 @@ export default function App() {
   const score = createMemo(() => {
     const done = (calls() || []).filter((c) => (c.lands ?? c.shot) <= time());
     return { hits: done.filter((c) => c.hit).length, shots: done.length };
+  });
+
+  /** The settings of the round on screen. The robots play with those of the first round. */
+  const settings = createMemo(() => {
+    const rows = board()?.[kind()] || [];
+    const row = rows.find((r) => `/api/${kind()}/${r.run}` === pick()?.url);
+    if (tab() === 'matches' || !(row || rows[0])) return [];
+    return settingsOf(kind(), (row || rows[0]).result, row?.result.players.at(-1).input || '', !row);
   });
 
   /* Matches */
@@ -256,7 +290,7 @@ export default function App() {
       onKill() {}
     });
     const onKey = (e) => {
-      if (reading() || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (reading() || document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
       const go = {
         ' ': toggle,
         ArrowDown: () => step(1),
@@ -324,6 +358,14 @@ export default function App() {
 
         <Show when={!reading() && tab() !== 'matches'}>
           <p class="about">{tab() === 'still' ? '50 shots each at targets that stand still: a quick turn, a closer look, a correction, then the shot. No answer is too late.' : tab() === 'aim' ? '50 shots each: a quick turn, a closer look, a correction, then the shot. Everything happens a fixed time after the model looks, 1 second unless it says otherwise, so it has to work out where the target will be.' : '48 shots each, with one turn a shot. The model is told how fast the targets move.'}</p>
+          <Show when={split()}>
+            <div class="method">
+              <div role="group" aria-label="How the model answers">
+                <For each={Object.entries(METHODS)}>{([id, [name]]) => <button aria-pressed={method() === id} onClick={() => answerIn(id)}>{name}</button>}</For>
+              </div>
+              <p>{METHODS[method()][1]}</p>
+            </div>
+          </Show>
           <ol class="list">
             <For each={models()}>
               {(m) => {
@@ -359,12 +401,14 @@ export default function App() {
               }}
             </For>
           </ol>
-          <h2>To compare: robots</h2>
-          <ul class="small">
-            <For each={robots()}>
-              {(r) => <li><button aria-pressed={pick()?.url === r.url} onClick={() => watch(r.name, r.url)}><span>{r.name}</span><b>{r.hits === undefined ? '' : `${Math.round(r.hits)}%`}</b></button></li>}
-            </For>
-          </ul>
+          <Show when={!split() || method() === 'angles'}>
+            <h2>To compare: robots</h2>
+            <ul class="small">
+              <For each={robots()}>
+                {(r) => <li><button aria-pressed={pick()?.url === r.url} onClick={() => watch(r.name, r.url)}><span>{r.name}</span><b>{r.hits === undefined ? '' : `${Math.round(r.hits)}%`}</b></button></li>}
+              </For>
+            </ul>
+          </Show>
         </Show>
 
         <Show when={!reading() && tab() === 'matches'}>
@@ -420,7 +464,7 @@ export default function App() {
             </div>
             <div class="count"><b>{score().hits}</b> of {score().shots}<small>hits</small></div>
             <Show when={call().done}>
-              <div class={`result ${call().how}`}>{WORD[call().how]}<small>{call().how === 'late' ? `took ${seconds(call().latency_ms)}` : `${call().error_deg.toFixed(1)}° off after ${seconds(call().latency_ms)}`}</small></div>
+              <div class={`result ${call().how}`}>{WORD[call().how]}<small>{call().how === 'late' ? `took ${seconds(call().latency_ms)}` : `${call().error_deg.toFixed(1)}° off${tab() === 'still' && !call().latency_ms ? '' : ` after ${seconds(call().latency_ms)}`}`}</small></div>
             </Show>
           </Show>
 
@@ -479,6 +523,10 @@ export default function App() {
             <div class="set" role="group" aria-label="Camera"><For each={CAMERAS}>{([id, text]) => <button aria-pressed={cam() === id} onClick={() => look(id)}>{text}</button>}</For></div>
           </div>
         </div>
+
+        <Show when={calls() && settings().length}>
+          <Info calls={calls()} at={at()} time={time()} asked={replay().asked} name={pick()?.name} settings={settings()} colors={[1, 2, 3].map(color)} engine={() => engine} playing={playing()} toggle={toggle} jump={jump} />
+        </Show>
       </main>
 
       <Show when={reading()}><Method board={board()} /></Show>

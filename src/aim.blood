@@ -11,13 +11,14 @@ const WAYS: [Way; 5] = [.Walking, .Running, .Surging, .Curving, .Sniper]
 /// Without movement, only the distance differs: 10 to 20 m, and 34 to 58 m through the scope.
 const STILL_WAYS: [Way; 2] = [.Near, .Far]
 
+priv fn Way.still(w: Way) -> bool { w is .Near | .Far }
 priv fn Way.scoped(w: Way) -> bool { w == .Sniper || w == .Far }
 
 priv fn Way.name(w: Way) -> str { match w { .Walking => "walking", .Running => "running", .Surging => "surging", .Curving => "curving", .Sniper => "sniper", .Near => "near", .Far => "far" } }
 
 /// The first look comes this many ticks after the targets are up, so there is a past to show.
 const AIM_LOOK: u64 = 66
-/// Both answers together may take this many seconds.
+/// Both answers together may take this many seconds when the targets move. When they stand still, no answer is late.
 const AIM_PATIENCE: f32 = 4.0
 /// How far away and how high the levels are: three near ones, and three for the sniper.
 const TIERS: [(f32, f32); 6] = [(10.0, 0.0), (15.0, 2.0), (20.0, 4.7), (34.0, 9.0), (46.0, 13.0), (58.0, 17.0)]
@@ -31,8 +32,11 @@ const FLICK_HIGH: i32 = 20
 const FIX_TURNS: [(f32, f32); 3] = [(3.0, 0.2), (8.0, 0.5), (35.0, 1.0)]
 const FIX_HEIGHTS: [(f32, f32); 3] = [(2.0, 0.2), (5.0, 0.5), (12.0, 1.0)]
 /// Every turn and every shot happens exactly this long after the look, in milliseconds. An answer that comes earlier
-/// waits, and one that comes later is a miss. So a model can work out where the target will be.
+/// waits, and one that comes later is a miss. So a model can work out where the target will be. Without movement there is
+/// no such delay: each move happens when the answer is there.
 const REACT: f64 = 1000.0
+/// Robots answer at once. Without movement their moves still get this pause, so that people can follow them.
+const ROBOT_PAUSE: f64 = 300.0
 /// Longer than the patience, so the shot counts as late.
 const TOO_LATE: f64 = 9000.0
 /// How long ago the positions and the pictures are from, in seconds.
@@ -62,6 +66,14 @@ priv struct Task { way: Way, paths: Vec<Path>, target: u64, seed: u64 }
 
 /// The two moves of a player, in degrees, and how long each took.
 priv struct Moves { turn: f32 = 0.0, height: f32 = 0.0, ms: f64 = 0.0, fix_turn: f32 = 0.0, fix_height: f32 = 0.0, fix_ms: f64 = 0.0, error: str = "", think: f64 = 0.0, fix_think: f64 = 0.0 }
+
+/// How a round was played, for the viewer: what the players were sent follows from this, the tasks and their moves.
+/// `old` is the first wording ("exactly 1.00 second"). Whoever changes the wording again has to keep this one and the
+/// present one apart here, or the viewer shows words that were never sent.
+priv struct Round { still: bool = false, react_ms: u64 = 1000, input: str = "text", coords: bool = false, old: bool = false, robot: Option<u64> = .None }
+
+/// How long after a look its move happens, for the viewer: null when it happens as soon as the answer is there.
+priv fn Round.delay(o: Round) -> str { if o.still { "null" } else { "${o.react_ms}" } }
 
 priv struct Landed { hit: Option<u64> = .None, right: bool = false, at_once: bool = false, late: bool = false, flick_off: f32 = 0.0, off: f32 = 0.0 }
 
@@ -182,7 +194,7 @@ priv fn shoot(mut sim: Simulation, task: Task, t: f32, yaw: f32, pitch: f32) -> 
 priv fn aim_replay(player: str, seed: u64) -> Replay { Replay.new(aim_sim(), [player.clone(), "target", "target", "target"], RANGE_RATE / 2, seed, true) }
 
 /// Plays the tasks with these moves, and records it all for the viewer.
-priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay) -> (Vec<Landed>, Simulation) needs { Libm } {
+priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay, round: Option<Round>) -> (Vec<Landed>, Simulation) needs { Libm } {
     let sim = aim_sim()
     let probe = aim_sim()
     let out: Vec<Landed> = []
@@ -191,7 +203,9 @@ priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay) -> (
     for n in 0..tasks.len() {
         let task: view Task = tasks[n]
         let m: view Moves = moves[n]
-        let r = Landed { late: !m.error.is_empty() || (m.ms + m.fix_ms) / 1000.0 > AIM_PATIENCE.to_f64() }
+        let r = Landed { late: !m.error.is_empty() || (!task.way.still() && (m.ms + m.fix_ms) / 1000.0 > AIM_PATIENCE.to_f64()) }
+        // How long the player needed, or in a round with a delay, when its moves counted.
+        let spent = if r.late || task.way.still() { m.think + m.fix_think } else { m.ms + m.fix_ms }
         let whole = (AIM_PATIENCE * RANGE_RATE.to_f32()).to_u64()
         let look = AIM_LOOK
         let turned = look + if r.late { std.num.min(ticks_of(m.ms), whole - 1) } else { ticks_of(m.ms) }
@@ -269,16 +283,16 @@ priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay) -> (
                 let last: Vec<Decision> = []
                 for a in sim.agents {
                     let intent: Intent = if !a.alive { .Dead } else if a.id > 0 { .Rotate } else if t < fired { .Track } else { .Engage }
-                    last.push(Decision { tick: sim.tick, time: sim.time, agent: a.id, intent, target: if a.id == 0 { .Some(task.target + 1) } else { .None }, latency_us: if a.id == 0 { ((m.ms + m.fix_ms) * 1000.0).to_u64() } else { 0 }, hp: a.hp, armor: a.armor, kills: a.stats.kills, deaths: a.stats.deaths, weapon: a.weapon.kind, ammo: a.weapon.ammo })
+                    last.push(Decision { tick: sim.tick, time: sim.time, agent: a.id, intent, target: if a.id == 0 { .Some(task.target + 1) } else { .None }, latency_us: if a.id == 0 { ((if task.way.still() { spent } else { m.ms + m.fix_ms }) * 1000.0).to_u64() } else { 0 }, hp: a.hp, armor: a.armor, kills: a.stats.kills, deaths: a.stats.deaths, weapon: a.weapon.kind, ammo: a.weapon.ammo })
                 }
                 replay.record(sim, last, fallen)
                 fallen.clear()
             }
         }
-        log.push("{\"index\":$n,\"drill\":\"${task.way.name()}\",\"start\":${num(round_to(start, 1000.0))},\"look\":${moment(start, look)},\"turned\":${moment(start, turned)},\"shot\":${moment(start, fired)},\"lands\":${moment(start, lands)},\"target_id\":${task.target + 1},\"hit\":${r.right},\"hit_id\":${if r.hit is .Some(h) { "${h + 1}" } else { "null" }},\"late\":${r.late},\"flick_off\":${num(round_to(r.flick_off, 100.0))},\"error_deg\":${num(round_to(r.off, 100.0))},\"latency_ms\":${num64((if r.late { m.think + m.fix_think } else { m.ms + m.fix_ms }).round())}}")
+        log.push("{\"index\":$n,\"drill\":\"${task.way.name()}\",\"start\":${num(round_to(start, 1000.0))},\"look\":${moment(start, look)},\"turned\":${moment(start, turned)},\"shot\":${moment(start, fired)},\"lands\":${moment(start, lands)},\"target_id\":${task.target + 1},\"hit\":${r.right},\"hit_id\":${if r.hit is .Some(h) { "${h + 1}" } else { "null" }},\"late\":${r.late},\"flick_off\":${num(round_to(r.flick_off, 100.0))},\"error_deg\":${num(round_to(r.off, 100.0))},\"latency_ms\":${num64(spent.round())}${if round is .Some(o) { ",\"looks\":[${std.text.join(looks_of(o, task, m), ",")}]" } else { "" }}}")
         out.push(r)
     }
-    replay.extra = ",\"mode\":\"aim\",\"calls\":[${std.text.join(log, ",")}]"
+    replay.extra = ",\"mode\":\"aim\",\"calls\":[${std.text.join(log, ",")}]${if round is .Some(o) { ",\"asked\":${asked_json(o)}" } else { "" }}"
     (out, move sim)
 }
 
@@ -287,11 +301,11 @@ priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay) -> (
 priv fn one_digit(x: f32) -> str { fixed(x.abs(), 1) }
 
 /// The scene in words. `look` is the tick of the look, and the crosshair is at `yaw` and `pitch`.
-priv fn aim_text(task: Task, look: u64, yaw: f32, pitch: f32, second: bool, numbers: bool, react_ms: u64, coords: bool) -> str needs { Libm } {
+priv fn aim_text(task: Task, look: u64, yaw: f32, pitch: f32, second: bool, numbers: bool, react_ms: u64, coords: bool, old: bool = false) -> str needs { Libm } {
     let still = task.way is .Near | .Far
-    let soon = if react_ms == 1000 { "one second" } else if react_ms == 500 { "half a second" } else { "$react_ms milliseconds" }
+    let soon = if old { "exactly 1.00 second" } else if react_ms == 1000 { "one second" } else if react_ms == 500 { "half a second" } else { "$react_ms milliseconds" }
     let called = std.text.ascii_lower_str(TARGETS[task.target].name)
-    let out = "I'm playing a video game, on its aim training course. Three targets ${if still { "stand still" } else { "are moving" }}: orange, green and purple. I must hit the $called one. I aim with the mouse, in two moves: first a quick turn, then a correction, and then I shoot.${if still { "" } else { " My reaction time is always the same: whatever I decide now happens $soon from now, never earlier and never later. The targets keep moving until then, so I must aim where the target will be, not where it is." }}"
+    let out = "I'm playing a video game, on its aim training course. Three targets ${if still { "stand still" } else { "are moving" }}: orange, green and purple. I must hit the $called one. I aim with the mouse, in two moves: first a quick turn, then a correction, and then I shoot.${if still { "" } else { " My reaction time is always the same: whatever I decide now happens $soon from now, never earlier and never later. The targets keep moving ${if old { "during that second" } else { "until then" }}, so I must aim where the target will be, not where it is." }}"
     out.push(if second { " I have made the quick turn. Now I decide the correction and shoot." } else { " Now I decide the quick turn." })
     let now = at_tick(look)
     if numbers {
@@ -343,7 +357,8 @@ priv fn closest(sizes: Vec<f32>, x: f32) -> f32 {
 
 priv fn fix_name(x: f32, less: str, more: str, none: str) -> str { if x == 0.0 { none.clone() } else { "${if x < 0.0 { less } else { more }}_${fixed(x.abs(), 1)}" } }
 
-priv fn aim_body(model: str, text: str, called: str, second: bool, still: bool, coords: bool, pictures: Vec<str>) -> str {
+/// All the answers a model can pick from, for the turn and for the height.
+priv fn aim_lists(second: bool, coords: bool) -> (str, str) {
     let turns: Vec<str> = []
     let heights: Vec<str> = []
     if coords {
@@ -362,10 +377,25 @@ priv fn aim_body(model: str, text: str, called: str, second: bool, still: bool, 
         for d in -FLICK_TURN..FLICK_TURN + 1 { turns.push("\"${turn_name(d)}\":\"${turn_text(d)}\"") }
         for d in FLICK_LOW..FLICK_HIGH + 1 { heights.push("\"${height_name(d)}\":\"${height_text(d)}\"") }
     }
-    let ask_turn = if coords { "In which column of the picture is the middle of the $called target?" } else if second { "How far must I still turn so that my shot hits the $called target?" } else { "How far must I turn so that my crosshair is ${if still { "on the $called target" } else { "where the $called target will be when the turn is done" }}?" }
-    let ask_height = if coords { "In which row of the picture is the middle of the $called target?" } else if second { "How much higher or lower must I aim so that my shot hits the $called target?" } else { "How far up or down must I aim so that my crosshair is ${if still { "on the $called target" } else { "where the $called target will be when the turn is done" }}?" }
+    ("{${std.text.join(turns, ",")}}", "{${std.text.join(heights, ",")}}")
+}
+
+/// The two questions.
+priv fn aim_asks(called: str, second: bool, still: bool, coords: bool, old: bool = false) -> (str, str) {
+    if coords { return ("In which column of the picture is the middle of the $called target?", "In which row of the picture is the middle of the $called target?") }
+    if second {
+        let end = if old { "hit the $called target, with a shot that goes off exactly 1.00 second from now?" } else { "so that my shot hits the $called target?" }
+        return ("How far must I still turn ${if old { "to " } else { "" }}$end", "How much higher or lower must I aim ${if old { "to " } else { "" }}$end")
+    }
+    let end = if still { "on the $called target" } else { "where the $called target will be ${if old { "exactly 1.00 second from now" } else { "when the turn is done" }}" }
+    ("How far must I turn so that my crosshair is $end?", "How far up or down must I aim so that my crosshair is $end?")
+}
+
+priv fn aim_body(model: str, text: str, called: str, second: bool, still: bool, coords: bool, pictures: Vec<str>) -> str {
+    let (turns, heights) = aim_lists(second, coords)
+    let (ask_turn, ask_height) = aim_asks(called, second, still, coords)
     let images = if pictures.is_empty() { "" } else { ",\"images\":[${std.text.join([quoted(x) for x in pictures], ",")}]" }
-    "{\"model\":${quoted(model)},\"state\":${quoted(text)}$images,\"questions\":{\"turn\":{\"type\":\"choice\",\"instructions\":\"$ask_turn\",\"criteria\":{${std.text.join(turns, ",")}}},\"height\":{\"type\":\"choice\",\"instructions\":\"$ask_height\",\"criteria\":{${std.text.join(heights, ",")}}}}}"
+    "{\"model\":${quoted(model)},\"state\":${quoted(text)}$images,\"questions\":{\"turn\":{\"type\":\"choice\",\"instructions\":\"$ask_turn\",\"criteria\":$turns},\"height\":{\"type\":\"choice\",\"instructions\":\"$ask_height\",\"criteria\":$heights}}}"
 }
 
 /// Reads an answer as degrees to turn and to aim up, with how long it took.
@@ -415,11 +445,12 @@ priv fn read_mouse(a: Answer, second: bool, coords: bool, yaw: f32, pitch: f32, 
     out
 }
 
-/// The pictures for a look, from the program that draws with the website's engine (frontend/scripts/view_server.mjs).
-priv fn aim_pictures(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, zoom: i32) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock, Libm } {
+/// Nothing moves in a static round, so one picture says it all, and it can be sharper.
+priv fn picture_times(still: bool) -> Vec<f32> { if still { [0.0] } else { [x for x in PAST_SEEN] } }
+
+/// Where the targets are on each picture: the place, the way they face, and the place a second later at this speed.
+priv fn picture_spots(task: Task, look: u64, seen: Vec<f32>) -> Vec<str> needs { Libm } {
     let frames: Vec<str> = []
-    // Nothing moves in a static round, so one picture says it all, and it can be sharper.
-    let seen: Vec<f32> = if cfg.still { [0.0] } else { [x for x in PAST_SEEN] }
     for ago in seen {
         let spots: Vec<str> = []
         for p in task.paths {
@@ -429,6 +460,13 @@ priv fn aim_pictures(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, z
         }
         frames.push("[${std.text.join(spots, ",")}]")
     }
+    frames
+}
+
+/// The pictures for a look, from the program that draws with the website's engine (frontend/scripts/view_server.mjs).
+priv fn aim_pictures(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, zoom: i32) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock, Libm } {
+    let seen = picture_times(cfg.still)
+    let frames = picture_spots(task, look, seen)
     let q = Ask { agent: 0, endpoint: cfg.pictures.clone(), kh_item: .None, purpose: "pictures", timeout_secs: 60, body: "{\"yaw\":${num(yaw)},\"pitch\":${num(pitch)},\"zoom\":$zoom,\"grid\":${cfg.coords},\"sniper\":${task.way.scoped()},${if cfg.still { "\"quality\":0.85," } else { "\"ago\":[${std.text.join([num(x) for x in PAST_SEEN], ",")}]," }}\"frames\":[${std.text.join(frames, ",")}]}" }
     let raw = match q.send().reply { .Ok(x) => x.clone(), .Err(e) => return .Err("no picture: $e") }
     let v = std.json.Value.parse(raw) catch { _ => return .Err("no picture: ${cut(raw, 100)}") }
@@ -438,9 +476,11 @@ priv fn aim_pictures(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, z
     if out.len() == seen.len() { .Ok(out) } else { .Err("no picture: ${out.len()} came") }
 }
 
+priv fn zoom_of(task: Task, second: bool) -> i32 { if !second { 1 } else if task.way.scoped() { 4 } else { 2 } }
+
 priv fn ask_move(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, second: bool) -> Click needs { std.sys.Process, std.sys.Clock, Libm } {
     let pictures: Vec<str> = []
-    let zoom: i32 = if !second { 1 } else if task.way.scoped() { 4 } else { 2 }
+    let zoom = zoom_of(task, second)
     if cfg.input != "text" {
         match aim_pictures(cfg, task, look, yaw, pitch, zoom) { .Ok(x) => pictures = x.clone(), .Err(e) => return Click { error: e.clone() } }
     }
@@ -457,13 +497,14 @@ priv fn ask_move(cfg: Config, task: Task, look: u64, yaw: f32, pitch: f32, secon
     r
 }
 
-/// When an answer that took `ms` takes effect.
-priv fn acts_after(cfg: Config, ms: f64) -> f64 { if ms > cfg.react_ms.to_f64() && !cfg.still { TOO_LATE } else { cfg.react_ms.to_f64() } }
+/// When an answer that took `ms` takes effect. Never 0: that means it was not asked.
+priv fn acts_after(cfg: Config, ms: f64) -> f64 { if cfg.still { at_once(ms) } else if ms > cfg.react_ms.to_f64() { TOO_LATE } else { cfg.react_ms.to_f64() } }
+priv fn at_once(ms: f64) -> f64 { std.num.max(ms, 1.0) }
 
 priv fn ask_task(cfg: Config, task: Task) -> Moves needs { std.sys.Process, std.sys.Clock, Libm } {
     let a = ask_move(cfg, task, AIM_LOOK, 0.0, 0.0, false)
     let m = Moves { turn: a.turn, height: a.height, ms: acts_after(cfg, a.ms), error: a.error.clone(), think: a.ms }
-    if a.error.is_empty() && m.ms < TOO_LATE {
+    if a.error.is_empty() && (cfg.still || m.ms < TOO_LATE) {
         let b = ask_move(cfg, task, AIM_LOOK + ticks_of(cfg.react_ms.to_f64()), a.turn, a.height, true)
         m.fix_turn = b.turn
         m.fix_height = b.height
@@ -482,7 +523,7 @@ priv fn ask_tasks(cfg: Config, tasks: Vec<Task>) -> Vec<Moves> needs { std.sys.P
     std.tasks.for_n_bounded(tasks.len(), cfg.parallel) { i => ask_task(cfg, tasks[i]) }
 }
 
-/// The players without a model. All act after exactly one second, as the models do.
+/// The players without a model. When the targets move, all act after exactly one second, as the models do.
 @derive(Copy, Eq)
 priv enum Guess { Knows, Steady, Still }
 const AIM_ROBOTS: [(str, Guess); 3] = [("knows the path", .Knows), ("works out the speed", .Steady), ("aims where the target is", .Still)]
@@ -515,18 +556,106 @@ priv fn aim_robot(task: Task, g: Guess, react_ms: f64) -> Moves needs { Libm } {
     let (turn, height) = (whole_degree(a, -FLICK_TURN, FLICK_TURN), whole_degree(b, FLICK_LOW, FLICK_HIGH))
     let fly = if g == .Still { 0.0 } else { flight(task.way, p, second + react) }
     let (c, d) = away(turn, height, chest_of(guess_at(g, p, second, react + fly)))
-    Moves { turn, height, ms: react_ms, fix_turn: closest(fix_sizes(FIX_TURNS), c), fix_height: closest(fix_sizes(FIX_HEIGHTS), d), fix_ms: react_ms, think: react_ms, fix_think: react_ms }
+    let think: f64 = if task.way.still() { 0.0 } else { react_ms }
+    let acts = if task.way.still() { ROBOT_PAUSE } else { react_ms }
+    Moves { turn, height, ms: acts, fix_turn: closest(fix_sizes(FIX_TURNS), c), fix_height: closest(fix_sizes(FIX_HEIGHTS), d), fix_ms: acts, think, fix_think: think }
+}
+
+// What the players were sent and what they picked, for the viewer
+
+/// The column and the row of the picture that a turn from here leads to, or none when it is not on the picture.
+/// The other way around from `place_to_turn`.
+priv fn turn_to_cell(yaw: f32, pitch: f32, zoom: f32, turn: f32, height: f32) -> Option<(i32, i32)> needs { Libm } {
+    let wide = sin_cos(to_radians(48.0))
+    let half = wide.sin / wide.cos / zoom
+    let ahead = forward_from_angles(to_radians(yaw), to_radians(pitch))
+    let right = vec3(0.0, 1.0, 0.0).cross(ahead).normalized()
+    let up = ahead.cross(right).normalized()
+    let d = forward_from_angles(to_radians(yaw + turn), to_radians(pitch + height))
+    let deep = d.dot(ahead)
+    if deep < 0.01 { return .None }
+    let x = (d.dot(right) / deep / half + 1.0) / 2.0 * COLUMNS.to_f32()
+    let y = (1.0 - d.dot(up) / deep / (half * 432.0 / 768.0)) / 2.0 * ROWS.to_f32()
+    if x < 0.0 || y < 0.0 || x >= COLUMNS.to_f32() || y >= ROWS.to_f32() { .None } else { .Some((x.floor().to_i32(), y.floor().to_i32())) }
+}
+
+priv fn cell_json(c: Option<(i32, i32)>) -> str { if c is .Some(x) { "[${x.0},${x.1}]" } else { "null" } }
+priv fn pair(a: f32, b: f32) -> str { "[${fixed(a, 1)},${fixed(b, 1)}]" }
+
+/// The looks of one shot. The second only happened when the first answer came in time and could be used.
+priv fn looks_of(o: Round, task: Task, m: Moves) -> Vec<str> needs { Libm } {
+    let react = ticks_of(o.react_ms.to_f64())
+    let failed = !m.error.is_empty()
+    let out: Vec<str> = [look_json(o, task, false, AIM_LOOK, 0.0, 0.0, m.turn, m.height, m.think, m.ms, failed && m.fix_ms == 0.0)]
+    if m.fix_ms > 0.0 { out.push(look_json(o, task, true, AIM_LOOK + react, m.turn, m.height, m.fix_turn, m.fix_height, m.fix_think, m.fix_ms, failed)) }
+    out
+}
+
+/// One look: `text` and `asks` word for word, the same numbers or places as data, what was picked, how long the answer
+/// took, when it took effect (never, if it came too late), and the turn that would have been right.
+priv fn look_json(o: Round, task: Task, second: bool, look: u64, yaw: f32, pitch: f32, turn: f32, height: f32, think: f64, acts: f64, failed: bool) -> str needs { Libm } {
+    let p = task.paths[task.target]
+    let zoom = zoom_of(task, second)
+    let then = at_tick(look + ticks_of(o.react_ms.to_f64()))
+    let need = away(yaw, pitch, chest_of(p.at(then + if second { flight(task.way, p, then) } else { 0.0 })))
+    let need_cell = if o.coords { cell_json(turn_to_cell(yaw, pitch, zoom.to_f32(), need.0, need.1)) } else { "null" }
+    let out = "{\"zoom\":$zoom,\"need\":${pair(need.0, need.1)},\"need_cell\":$need_cell"
+    if failed { out.push(",\"picked\":null") } else {
+        let names = if o.coords {
+            if turn_to_cell(yaw, pitch, zoom.to_f32(), turn, height) is .Some(c) { ("column_${c.0}", "row_${c.1}") } else { ("", "") }
+        } else if second { (fix_name(turn, "left", "right", "straight"), fix_name(height, "down", "up", "level")) } else { (turn_name(turn.round().to_i32()), height_name(height.round().to_i32())) }
+        out.push(",\"picked\":[\"${names.0}\",\"${names.1}\"],\"move\":${pair(turn, height)}")
+    }
+    if o.robot.is_some() { return "$out,\"acts_ms\":${num64(acts)}}" }
+    out.push(",\"took_ms\":${num64(think.round())},\"acts_ms\":${if !o.still && acts >= TOO_LATE { "null" } else { num64(acts) }}")
+    let (ask_turn, ask_height) = aim_asks(std.text.ascii_lower_str(TARGETS[task.target].name), second, o.still, o.coords, o.old)
+    out.push(",\"text\":${quoted(aim_text(task, look, yaw, pitch, second, o.input != "picture", o.react_ms, o.coords, o.old))},\"asks\":[${quoted(ask_turn)},${quoted(ask_height)}]")
+    if o.input != "picture" {
+        let rows: Vec<str> = []
+        for q in task.paths {
+            let seen: Vec<str> = []
+            for ago in PAST {
+                let (a, b) = away(yaw, pitch, chest_of(q.at(at_tick(look) - ago)))
+                seen.push(pair(a, b))
+            }
+            let edge = to_degrees(Libm.atan2(q.reach, TIERS[q.level].0))
+            rows.push("{\"far\":${fixed(chest_of(q.at(at_tick(look))).dist(AgentState.new(0, STAND, 0.0).eye()), 0)},\"seen\":[${std.text.join(seen, ",")}],\"ends\":${if o.still { "null" } else { pair(-edge - yaw, edge - yaw) }}}")
+        }
+        out.push(",\"targets\":[${std.text.join(rows, ",")}]")
+    }
+    // The pictures were not kept. From these places the page can draw them again.
+    if o.input != "text" { out.push(",\"view\":[${num(yaw)},${num(pitch)}],\"spots\":[${std.text.join(picture_spots(task, look, picture_times(o.still)), ",")}]") }
+    "$out}"
+}
+
+/// What is the same for every shot of a round.
+priv fn asked_json(o: Round) -> str {
+    if o.robot is .Some(which) { return "{\"robot\":$which,\"react_ms\":${o.delay()},\"still\":${o.still}}" }
+    let lists: Vec<str> = []
+    for second in [false, true] {
+        let (turns, heights) = aim_lists(second, o.coords)
+        lists.push("[$turns,$heights]")
+    }
+    let ago: Vec<str> = if o.input == "text" { [] } else { [num(x) for x in picture_times(o.still)] }
+    "{\"numbers\":${o.input != "picture"},\"pictures\":[${std.text.join(ago, ",")}],\"answer\":\"${if o.coords { "coordinates" } else { "angles" }}\",\"react_ms\":${o.delay()},\"still\":${o.still},\"lists\":[${std.text.join(lists, ",")}]}"
 }
 
 /// A saved round played again from its moves, for the viewer.
-pub fn aim_again(player: str, seed: u64, count: u64, still: bool, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
+pub fn aim_again(player: str, seed: u64, count: u64, round: Round, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
     let moves: Vec<Moves> = [Moves { error: "no answer" } for _ in 0..count]
     for v in lines {
         let id = whole_at(v, "id") ?? count
         if id < count { moves[id] = Moves { turn: (number_at(v, "turn") ?? 0.0), height: (number_at(v, "height") ?? 0.0), ms: (number_at(v, "ms") ?? 0.0).to_f64(), fix_turn: (number_at(v, "fix_turn") ?? 0.0), fix_height: (number_at(v, "fix_height") ?? 0.0), fix_ms: (number_at(v, "fix_ms") ?? 0.0).to_f64(), error: text_at(v, "error") ?? "", think: (number_at(v, "think") ?? 0.0).to_f64(), fix_think: (number_at(v, "fix_think") ?? 0.0).to_f64() } }
     }
+    // The first still rounds were saved with a delay of one second. It made no difference, so it is left out here.
+    if round.still {
+        for m in mut moves {
+            m.ms = at_once(m.think)
+            if m.fix_ms > 0.0 { m.fix_ms = at_once(m.fix_think) }
+        }
+    }
     let replay = aim_replay(player, seed)
-    let (_, end) = play_tasks(make_tasks(seed, count, still), moves, mut replay)
+    let (_, end) = play_tasks(make_tasks(seed, count, round.still), moves, mut replay, .Some(round.clone()))
     replay.whole(end)
 }
 
@@ -534,7 +663,7 @@ pub fn aim_robot_again(which: u64, seed: u64, count: u64, still: bool, react_ms:
     let (name, g) = AIM_ROBOTS[which]
     let tasks = make_tasks(seed, count, still)
     let replay = aim_replay(name, seed)
-    let (_, end) = play_tasks(tasks, [aim_robot(t, g, react_ms) for t in tasks], mut replay)
+    let (_, end) = play_tasks(tasks, [aim_robot(t, g, react_ms) for t in tasks], mut replay, .Some(Round { still, react_ms: react_ms.to_u64(), robot: .Some(which) }))
     replay.whole(end)
 }
 
@@ -546,7 +675,7 @@ pub fn run_aim(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, 
     for (name, g) in AIM_ROBOTS {
         let moves: Vec<Moves> = [aim_robot(t, g, cfg.react_ms.to_f64()) for t in tasks]
         let replay = aim_replay(name, cfg.seed)
-        let (landed, _) = play_tasks(tasks, moves, mut replay)
+        let (landed, _) = play_tasks(tasks, moves, mut replay, .None)
         rows.push(report_aim(name, "", tasks, moves, landed)?)
     }
     if cfg.model_given {
@@ -558,7 +687,7 @@ pub fn run_aim(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, 
         }
         save(std.path.join(cfg.out_dir, "clicks.jsonl"), "${std.text.join(log, "\n")}\n")?
         let replay = aim_replay(cfg.model, cfg.seed)
-        let (landed, _) = play_tasks(tasks, moves, mut replay)
+        let (landed, _) = play_tasks(tasks, moves, mut replay, .None)
         rows.push(report_aim(cfg.model, if cfg.coords { "${cfg.input}, coordinates" } else if cfg.react_ms == 1000 || cfg.still { cfg.input.clone() } else { "${cfg.input}, ${cfg.react_ms} ms" }, tasks, moves, landed)?)
         for m in moves {
             if !m.error.is_empty() {
@@ -567,7 +696,7 @@ pub fn run_aim(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, 
             }
         }
     }
-    save(std.path.join(cfg.out_dir, "result.json"), "{\"version\":3,\"react_ms\":${cfg.react_ms},\"still\":${cfg.still},\"seed\":${cfg.seed},\"calls\":${tasks.len()},\"players\":[\n${std.text.join(rows, ",\n")}\n]}\n")?
+    save(std.path.join(cfg.out_dir, "result.json"), "{\"version\":3,${if cfg.still { "" } else { "\"react_ms\":${cfg.react_ms}," }}\"still\":${cfg.still},\"seed\":${cfg.seed},\"calls\":${tasks.len()},\"players\":[\n${std.text.join(rows, ",\n")}\n]}\n")?
 }
 
 priv fn report_aim(name: str, input: str, tasks: Vec<Task>, moves: Vec<Moves>, landed: Vec<Landed>) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {

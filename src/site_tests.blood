@@ -28,3 +28,53 @@ test "a run played again from its clicks has every call and the model's name" {
         assert !text.contains("\"hit\":true")
     }
 }
+
+test "the viewer gets what the model was sent, what it picked and what was right" {
+    provide { Libm } {
+        let click = "{\"id\":0,\"turn\":-7.0,\"height\":5.0,\"ms\":1000.0,\"fix_turn\":3.5,\"fix_height\":-0.2,\"fix_ms\":9000.0,\"think\":369.0,\"fix_think\":1343.0,\"error\":\"\"}"
+        let lines: Vec<std.json.Value> = [std.json.Value.parse(click)?]
+        for old in [false, true] {
+            let text = std.text.from_utf8_lossy(aim_again("some-model", 1, 5, Round { old }, lines))
+            let v = std.json.Value.parse(text)?
+            let .Some(calls) = v.get_view("calls") else { fail std.NotFound {} }
+            let .Some(shot) = calls.at_view(0) else { fail std.NotFound {} }
+            let .Some(looks) = shot.get_view("looks") else { fail std.NotFound {} }
+            assert looks.len() == 2
+            let .Some(first) = looks.at_view(0) else { fail std.NotFound {} }
+            let .Some(second) = looks.at_view(1) else { fail std.NotFound {} }
+            let task: view Task = make_tasks(1, 5, false)[0]
+            assert text_at(first, "text") == .Some(aim_text(task, AIM_LOOK, 0.0, 0.0, false, true, 1000, false, old))
+            assert text_at(second, "text") == .Some(aim_text(task, AIM_LOOK + 60, -7.0, 5.0, true, true, 1000, false, old))
+            // The first wording wrote the time in another way. Both are known word for word.
+            assert text.contains("happens exactly 1.00 second from now") == old
+            assert text.contains("happens one second from now") == !old
+            assert text.contains("\"picked\":[\"left_7\",\"up_5\"],\"move\":[-7.0,5.0],\"took_ms\":369.0,\"acts_ms\":1000.0")
+            assert text.contains("\"picked\":[\"right_3.5\",\"down_0.2\"],\"move\":[3.5,-0.2],\"took_ms\":1343.0,\"acts_ms\":null")
+            // The other shots have no answer, so there was no second look and nothing was picked.
+            let .Some(none) = calls.at_view(1) else { fail std.NotFound {} }
+            let .Some(one) = none.get_view("looks") else { fail std.NotFound {} }
+            assert one.len() == 1
+        }
+        // A place on the picture leads to a turn, and the turn back to the same place.
+        let cells: [(i32, i32); 4] = [(0, 0), (48, 27), (95, 53), (13, 40)]
+        for c in cells {
+            let to = place_to_turn(-9.4, 3.2, 4.0, (c.0.to_f32() + 0.5) / 48.0 - 1.0, 1.0 - (c.1.to_f32() + 0.5) / 27.0)
+            assert turn_to_cell(-9.4, 3.2, 4.0, to.0, to.1) == .Some(c)
+        }
+    }
+}
+
+test "without movement every move happens when the answer is there, and none is late" {
+    provide { Libm } {
+        // The answers of a robot, which hit, with the delay that the first rounds were saved with. Together they took 6 seconds.
+        let tasks = make_tasks(1, 2, true)
+        let m = aim_robot(tasks[0], .Knows, 1000.0)
+        let click = "{\"id\":0,\"turn\":${num(m.turn)},\"height\":${num(m.height)},\"ms\":1000.0,\"fix_turn\":${num(m.fix_turn)},\"fix_height\":${num(m.fix_height)},\"fix_ms\":1000.0,\"think\":2500.0,\"fix_think\":3500.0,\"error\":\"\"}"
+        let text = std.text.from_utf8_lossy(aim_again("some-model", 1, 2, Round { still: true, input: "picture" }, [std.json.Value.parse(click)?]))
+        assert text.contains("\"look\":1.1,\"turned\":3.6,\"shot\":7.1,\"lands\":7.1")
+        assert text.contains("\"hit\":true,") && text.contains("\"late\":false,") && text.contains("\"latency_ms\":6000.0")
+        assert text.contains("\"took_ms\":2500.0,\"acts_ms\":2500.0") && text.contains("\"react_ms\":null")
+        let robot = std.text.from_utf8_lossy(aim_robot_again(0, 1, 2, true, 1000.0))
+        assert robot.contains("\"look\":1.1,\"turned\":1.4,\"shot\":1.7,") && robot.contains("\"latency_ms\":0.0")
+    }
+}
