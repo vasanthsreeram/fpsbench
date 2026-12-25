@@ -3,6 +3,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
+/** The two ranges have no zones, no signs on the floor and no lamps. The long one is for the sniper test. */
+export const LONG = 'LONG RANGE';
+const isRange = (map) => map.name === 'PRACTICE RANGE' || map.name === LONG;
+
 const ZONES = { a: '#ff8a3d', b: '#4aa8ff', c: '#3ddc97', mid: '#ffc45c', bay: '#ff9f5a' };
 
 /** The color of the part of the map a point is in, as the match divides it. */
@@ -63,13 +67,13 @@ function stains(g, w, h, n, seed, alpha) {
   }
 }
 
-/** Cast concrete with panel joints and bolt holes: 4 m wide, 4 m high. */
-const wallColor = () =>
+/** Cast concrete with panel joints and bolt holes: 4 m wide, 4 m high. `calm` is clean, so nothing distracts from a small person. */
+const wallColor = (calm) =>
   paint(1024, 1024, (g, w, h) => {
     g.fillStyle = '#cfcbc4';
     g.fillRect(0, 0, w, h);
-    stains(g, w, h, 26, 5, 0.09);
-    speckle(g, w, h, 9000, 11, 0.1);
+    stains(g, w, h, 26, 5, calm ? 0.03 : 0.09);
+    if (!calm) speckle(g, w, h, 9000, 11, 0.1);
     const r = dice(77);
     for (let y = 0; y < 2; y++) {
       for (let x = 0; x < 2; x++) {
@@ -101,7 +105,7 @@ const wallColor = () =>
       }
     }
     // Rain marks under the joints
-    for (let i = 0; i < 34; i++) {
+    for (let i = 0; i < (calm ? 0 : 34); i++) {
       const x = r() * w;
       const y = r() < 0.5 ? 0 : 512;
       const len = 60 + r() * 260;
@@ -197,7 +201,8 @@ const crateGlow = () =>
 
 /** The whole floor in one picture: tiles, zone colors, markings and the soft dark along walls. */
 function floorColor(map, high) {
-  const k = high ? 64 : 34;
+  // The long range is far too big for so many pixels, and nobody sees its floor from close by.
+  const k = map.name === LONG ? 24 : high ? 64 : 34;
   return paint(Math.round(map.width * k), Math.round(map.depth * k), (g, w, h) => {
     g.fillStyle = '#7b7f87';
     g.fillRect(0, 0, w, h);
@@ -206,21 +211,21 @@ function floorColor(map, high) {
     for (let z = 0; z < map.depth; z += 2) {
       for (let x = 0; x < map.width; x += 2) {
         g.globalAlpha = 0.1;
-        g.fillStyle = zoneTint(x + 1, z + 1, map.width, map.depth);
+        g.fillStyle = map.name === LONG ? ZONES.b : zoneTint(x + 1, z + 1, map.width, map.depth);
         g.fillRect(x * k, z * k, tile, tile);
         g.globalAlpha = 1;
         g.fillStyle = `rgba(${r() < 0.5 ? '0,0,0' : '255,255,255'},${r() * 0.07})`;
         g.fillRect(x * k, z * k, tile, tile);
       }
     }
-    speckle(g, w, h, high ? 90000 : 26000, 3, 0.11);
+    if (map.name !== LONG) speckle(g, w, h, high ? 90000 : 26000, 3, 0.11);
     stains(g, w, h, 40, 8, 0.1);
     g.fillStyle = 'rgba(22,24,29,0.5)';
     for (let x = 0; x <= map.width; x += 2) g.fillRect(x * k - 1.5, 0, 3, h);
-    for (let z = 0; z <= map.depth; z += 2) g.fillRect(0, z * k - 1.5, w, 3);
+    if (map.name !== LONG) for (let z = 0; z <= map.depth; z += 2) g.fillRect(0, z * k - 1.5, w, 3); // From far away these run together
     g.fillStyle = 'rgba(255,255,255,0.1)';
     for (let x = 0; x <= map.width; x += 2) g.fillRect(x * k + 1.5, 0, 1.5, h);
-    for (let z = 0; z <= map.depth; z += 2) g.fillRect(0, z * k + 1.5, w, 1.5);
+    if (map.name !== LONG) for (let z = 0; z <= map.depth; z += 2) g.fillRect(0, z * k + 1.5, w, 1.5);
 
     // Site letters and lane lines
     const u = map.width / 60;
@@ -241,7 +246,7 @@ function floorColor(map, high) {
       g.restore();
     };
     // These belong to the arena.
-    if (map.name !== 'PRACTICE RANGE') {
+    if (!isRange(map)) {
     sign('A', 6.3, 20.0, 3.4, ZONES.a);
     sign('B', 30, 11.8, 3.2, ZONES.b);
     sign('C', 53.6, 19.8, 3.4, ZONES.c);
@@ -318,7 +323,7 @@ export function buildMap(map, quality) {
     const [x1, y1, z1] = b.max;
     const cx = (x0 + x1) / 2;
     const cz = (z0 + z1) / 2;
-    const zone = zoneTint(Math.min(Math.max(cx, 2), map.width - 2), cz, map.width, map.depth);
+    const zone = map.name === LONG ? ZONES.b : zoneTint(Math.min(Math.max(cx, 2), map.width - 2), cz, map.width, map.depth);
     if (b.material === 'crate') lists.crate.push(mapBox(b, '#ffffff', 0));
     else if (b.material === 'energy_crate') {
       const g = mapBox(b, '#ffffff', 0);
@@ -330,16 +335,16 @@ export function buildMap(map, quality) {
       lists.dark.push(mapBox(b, '#3a3f49', 4));
       // Light strips along the long sides
       const along = x1 - x0 > z1 - z0;
-      const y = y0 + (y1 - y0) * 0.5;
+      const y = map.name === LONG ? y1 - 0.06 : y0 + (y1 - y0) * 0.5; // On the long range it is the edge people run on.
       if (along) for (const z of [z0, z1]) lists.glow.push(mapBox(at(x0 + 0.15, y - 0.05, z - 0.02, x1 - 0.15, y + 0.05, z + 0.02), css, 0));
       else for (const x of [x0, x1]) lists.glow.push(mapBox(at(x - 0.02, y - 0.05, z0 + 0.15, x + 0.02, y + 0.05, z1 - 0.15), css, 0));
-      if (y1 - y0 > 0.55) {
+      if (y1 - y0 > 0.55 && map.name !== LONG) {
         if (along) lists.glow.push(mapBox(at(x0 + 0.3, y0 - 0.02, cz - 0.08, x1 - 0.3, y0 + 0.01, cz + 0.08), css, 0));
         else lists.glow.push(mapBox(at(cx - 0.08, y0 - 0.02, z0 + 0.3, cx + 0.08, y0 + 0.01, z1 - 0.3), css, 0));
       }
     } else {
       const platform = b.material === 'platform';
-      mix.copy(neutral).lerp(css, platform ? 0.5 : 0.24);
+      mix.copy(neutral).lerp(css, platform ? 0.5 : map.name === LONG ? 0.8 : 0.24);
       lists.wall.push(mapBox(b, mix, 4));
       if (y1 - y0 > 2) {
         // Plinth, painted zone band and coping
@@ -353,7 +358,7 @@ export function buildMap(map, quality) {
     }
   }
 
-  const wallMap = wallColor();
+  const wallMap = wallColor(map.name === LONG);
   const materials = {
     wall: new THREE.MeshStandardMaterial({ map: wallMap, bumpMap: quality > 0 ? wallMap : null, bumpScale: 1.2, vertexColors: true, roughness: 0.9 }),
     dark: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.25 }),
@@ -383,7 +388,7 @@ export function buildMap(map, quality) {
   group.add(floor);
   group.add(surroundings(map));
 
-  if (quality > 0 && map.name !== 'PRACTICE RANGE') {
+  if (quality > 0 && !isRange(map)) {
     const u = map.width / 60;
     const v = map.depth / 52;
     for (const [x, y, z, color, power] of [[9.7, 3.2, 13.2, ZONES.a, 26], [30, 3.6, 13.0, ZONES.b, 26], [49.7, 3.2, 12.8, ZONES.c, 26], [44.6, 3.0, 28.5, ZONES.bay, 18], [30, 3.0, 31.3, ZONES.mid, 16]]) {
@@ -433,6 +438,8 @@ function surroundings(map) {
     const x = cx + Math.cos(a) * far * 1.1;
     const z = cz + Math.sin(a) * far;
     const c = new THREE.Color().setHSL(0.08 + r() * 0.05, 0.08 + r() * 0.08, 0.42 + r() * 0.16);
+    // The steps of the long range reach far to the sides. No house may stand in them.
+    if (map.name === LONG && Math.abs(x - cx) < 80 && Math.abs(z - cz) < 82) continue;
     blocks.push(mapBox(at(x - w / 2, 0, z - w / 2, x + w / 2, h, z + w / 2), c, 4));
     if (r() < 0.5) blocks.push(mapBox(at(x - w / 4, h, z - w / 5, x + w / 6, h + 1 + r() * 2.5, z + w / 5), c, 4));
     if (h > 12) lights.push(mapBox(at(x - 0.25, h, z - 0.25, x + 0.25, h + 0.5, z + 0.25), '#ff5a4a', 0));
@@ -447,6 +454,8 @@ function surroundings(map) {
 }
 
 export const SUN = new THREE.Vector3(-34, 46, 38);
+/** On the long range the sun is behind the player, so people far away are lit from the front. */
+export const SUN_LONG = new THREE.Vector3(-30, 34, -52);
 
 /** Late afternoon: a warm horizon, thin clouds and the sun. */
 export function makeSky() {

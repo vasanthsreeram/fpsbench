@@ -27,11 +27,12 @@ export function styleOf(op, index) {
   return m && STYLES.includes(m[1].toLowerCase()) ? m[1].toLowerCase() : STYLES[index % STYLES.length];
 }
 
-function tones(rgb) {
+function tones(rgb, bright) {
   const base = new THREE.Color().setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, THREE.SRGBColorSpace);
   const hsl = {};
   base.getHSL(hsl);
   const at = (s, l) => new THREE.Color().setHSL(hsl.h, Math.min(1, hsl.s * s), l);
+  if (bright) return { base, cloth: at(0.9, 0.42), dark: at(0.8, 0.32), plate: at(1, 0.5), glow: at(1, 0.5), pale: at(1, 0.6) };
   return { base, cloth: at(0.62, 0.17), dark: at(0.42, 0.1), plate: at(0.84, 0.33), glow: at(1, 0.5), pale: at(1, 0.6) };
 }
 
@@ -477,11 +478,12 @@ function step(u) {
 }
 
 export class Operator {
-  constructor(op, index, base) {
+  /** `bright` puts the color on the clothes too, for somebody who is only seen from very far away. */
+  constructor(op, index, base, bright = false) {
     this.style = styleOf(op, index);
     this.materials = base;
-    const look = LOOKS[this.style];
-    const t = tones(op.color || [200, 200, 200]);
+    const look = bright ? { ...LOOKS[this.style], sleeve: 'cloth', fore: 'dark' } : LOOKS[this.style];
+    const t = tones(op.color || [200, 200, 200], bright);
     const pants = t[look.pants] || look.pants;
     this.look = look;
     this.tones = t;

@@ -15,7 +15,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         }
         try {
             if cfg.help { std.sys.Stdio.write_out(HELP)? } else {
-                match cfg.mode { .Match => run_match(cfg)?, .Bench => run_bench(cfg)?, .ProbeVision => run_probe(cfg)?, .Exam => run_exam(cfg)?, .Range => run_range(cfg)?, .Aim => run_aim(cfg)? }
+                match cfg.mode { .Match => run_match(cfg)?, .Bench => run_bench(cfg)?, .ProbeVision => run_probe(cfg)?, .Exam => run_exam(cfg)?, .Range => run_range(cfg)?, .Aim => run_aim(cfg)?, .Sniper => run_sniper(cfg)? }
             }
             0
         } catch { e => {

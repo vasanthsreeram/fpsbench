@@ -1,0 +1,148 @@
+namespace fpsbench
+
+priv fn all_terms() -> [Terms; 3] { [Terms { numbers: true, coords: false, react_ms: 1000 }, Terms { numbers: false, coords: false, react_ms: 1000 }, Terms { numbers: false, coords: true, react_ms: 1000 }] }
+
+/// How many of these answers hit.
+priv fn count_hits(sprints: Vec<Sprint>, picks: Vec<Pick>, terms: Terms) -> u64 needs { Libm } {
+    let sim = sniper_sim()
+    let n: u64 = 0
+    for i in 0..sprints.len() {
+        if picks[i].aim(sprints[i], terms.coords) is .Some(to) && sniper_shot(mut sim, sprints[i], terms.react(), to.0, to.1).hit { n += 1 }
+    }
+    n
+}
+
+test "sniper: only a player who works out the landing place hits, with each way to answer" {
+    provide { Libm } {
+        for terms in all_terms() {
+            let hits: [u64; 6] = [0; 6]
+            for seed in 1..7u64 {
+                let sprints = make_sprints(seed, 50, 1.0)
+                for k in 0..6u64 { hits[k] += count_hits(sprints, [marksman(s, MARKSMEN[k].1, terms) for s in sprints], terms) }
+            }
+            // Of 300 shots.
+            assert hits[0] == 300
+            assert hits[1] >= 297
+            // A guess at the speed must not be worth much.
+            assert hits[2] <= 60
+            assert hits[3] == 0
+            assert hits[4] == 0
+            assert hits[5] <= 6
+        }
+    }
+}
+
+test "sniper: no single answer scores on many shots" {
+    provide { Libm } {
+        let sprints = make_sprints(1, 50, 1.0)
+        for terms in [all_terms()[1], all_terms()[2]] {
+            let best: u64 = 0
+            // Which answers hit each shot. The two choices don't depend on each other, so all pairs of them are tried.
+            let counts: Vec<u64> = [0 for _ in 0..COLUMNS.to_u64() * ROWS.to_u64()]
+            let (wide, high) = if terms.coords { (COLUMNS, ROWS) } else { (2 * SNIPER_TURN + 1, 2 * SNIPER_HEIGHT + 1) }
+            let sim = sniper_sim()
+            for s in sprints {
+                let (a, b) = s.needed(1.0)
+                for x in 0..wide { for y in 0..high {
+                    let p = if terms.coords { Pick { turn: "column_$x", height: "row_$y" } } else { Pick { turn: sniper_turn(x - SNIPER_TURN), height: sniper_height(y - SNIPER_HEIGHT) } }
+                    let .Some(to) = p.aim(s, terms.coords) else { continue }
+                    // Far off is a miss for sure.
+                    if (to.0 - a).abs() > 0.5 || (to.1 - b).abs() > 1.0 { continue }
+                    if sniper_shot(mut sim, s, 1.0, to.0, to.1).hit { counts[(x * ROWS + y).to_u64()] += 1 }
+                } }
+            }
+            for c in counts { best = std.num.max(best, c) }
+            assert best >= 1
+            assert best <= 5
+        }
+    }
+}
+
+test "sniper: the person is in the picture at every look and at the landing, and the answers reach it" {
+    provide { Libm } {
+        for react_ms in [500u64, 1000, 2000] {
+            let react = react_ms.to_f32() / 1000.0
+            for seed in 1..5u64 {
+                let (left_side, ahead) = (0u64, 0u64)
+                for s in make_sprints(seed, 50, react) {
+                    let lands = react + s.flight(react)
+                    assert s.speed >= SLOWEST && s.speed <= FASTEST
+                    if s.side < 0.0 { left_side += 1 }
+                    for t in [-1.0f32, -0.5, 0.0, lands] {
+                        // Head and feet, inside the numbers along the edges and below the time.
+                        for up in [0.0f32, 1.86] {
+                            let (x, y) = s.pixel(s.at(t).add(vec3(0.0, up, 0.0)))
+                            assert x > 30.0 && x < 738.0 && y > 58.0 && y < 416.0
+                        }
+                    }
+                    // Nothing on the range hides the person, from a second before the look until after the landing.
+                    let map = sniper_map()
+                    for t in [-1.1f32, 0.0, lands, lands + 0.5] {
+                        for up in [0.1f32, 1.0, 1.6] { assert map.has_line_of_sight(sniper_eye(), s.at(t).add(vec3(0.0, up, 0.0))) }
+                    }
+                    let (a, b) = s.needed(react)
+                    assert (a - s.yaw).abs() <= 7.01 && (b - s.pitch).abs() <= 2.41
+                    if (a - s.yaw) * s.side > 0.0 { ahead += 1 }
+                }
+                assert left_side == 25
+                // The scope is not always ahead of the person.
+                assert react_ms > 1000 || ahead <= 48
+            }
+        }
+    }
+}
+
+test "sniper: signs, late answers and what is written down for the site" {
+    provide { Libm } {
+        let terms = Terms { numbers: false, coords: true, react_ms: 1000 }
+        let sprints = make_sprints(1, 50, 1.0)
+        let sim = sniper_sim()
+        for s in sprints {
+            let (a, b) = s.needed(1.0)
+            let r = sniper_shot(mut sim, s, 1.0, a + s.side, b)
+            assert !r.hit && r.ahead_deg > 0.99 && r.ahead_m > 1.2
+            assert sniper_shot(mut sim, s, 1.0, a - s.side, b).ahead_m < -1.2
+            assert sniper_shot(mut sim, s, 1.0, a, b).ahead_m.abs() < 0.02
+        }
+        let good = pick_needed(sprints[0], 1.0, true)
+        let late = pick_needed(sprints[1], 1.0, true)
+        let lines: Vec<std.json.Value> = [
+            std.json.Value.parse("{\"id\":0,\"turn\":\"${good.turn}\",\"height\":\"${good.height}\",\"ms\":300.0,\"error\":\"\",\"text\":\"what was sent\"}")?,
+            std.json.Value.parse("{\"id\":1,\"turn\":\"${late.turn}\",\"height\":\"${late.height}\",\"ms\":1001.0,\"error\":\"\"}")?
+        ]
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(sniper_again("some-model", 1, 50, 1000, "picture", true, lines)))?
+        assert text_at(v, "mode") == .Some("sniper")
+        assert text_at(v, "method") == .Some("coordinates")
+        let .Some(calls) = v.get_view("calls") else { fail std.NotFound {} }
+        assert calls.len() == 50
+        let .Some(first) = calls.at_view(0) else { fail std.NotFound {} }
+        let .Some(second) = calls.at_view(1) else { fail std.NotFound {} }
+        let .Some(third) = calls.at_view(2) else { fail std.NotFound {} }
+        assert first.get_view("hit") is .Some(h) && h.as_bool() == .Some(true)
+        let .Some(looks) = first.get_view("looks") else { fail std.NotFound {} }
+        let .Some(look) = looks.at_view(0) else { fail std.NotFound {} }
+        assert text_at(look, "text") == .Some("what was sent")
+        assert look.get_view("spots") is .Some(spots) && spots.len() == 3
+        assert v.get_view("asked") is .Some(asked) && asked.get_view("lists").is_some()
+        assert ((number_at(first, "shot") ?? 0.0) - (number_at(first, "look") ?? 0.0) - 1.0).abs() < 0.002
+        assert (number_at(first, "lands") ?? 0.0) > (number_at(first, "shot") ?? 0.0) + 0.6
+        assert second.get_view("late") is .Some(l) && l.as_bool() == .Some(true)
+        assert second.get_view("hit") is .Some(h2) && h2.as_bool() == .Some(false)
+        assert text_at(third, "error") == .Some("no answer")
+        assert std.json.Value.parse(std.text.from_utf8_lossy(sniper_robot_again(1, 1, 50, 1000, "text", false)))?.get_view("calls").is_some()
+        assert terms.method() == "coordinates"
+    }
+}
+
+test "sniper: the model is told all but the speed" {
+    provide { Libm } {
+        let s = make_sprints(1, 50, 1.0)[0]
+        for terms in all_terms() {
+            let text = sniper_text(s, terms)
+            for part in ["exactly one second", "80 m away", "120 m a second"] { assert text.contains(part) }
+            assert text.contains(if terms.numbers { "1.00 s ago" } else { "half a second ago" })
+            assert !text.contains("${fixed(s.speed, 1)} m") && !text.contains("${fixed(s.speed, 2)} m")
+            assert !text.contains("runs to the")
+        }
+    }
+}

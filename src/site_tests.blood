@@ -78,3 +78,28 @@ test "without movement every move happens when the answer is there, and none is 
         assert robot.contains("\"look\":1.1,\"turned\":1.4,\"shot\":1.7,") && robot.contains("\"latency_ms\":0.0")
     }
 }
+
+test "the old sniper drill does not count any more, and the other shots score as before" {
+    provide { Libm } {
+        // A round as it was saved, with 50 shots. The robot's answers hit all of them.
+        let lines: Vec<std.json.Value> = []
+        let tasks = make_tasks(1, 40, false)
+        for i in 0..50u64 {
+            let m = if i < 40 { aim_robot(tasks[i], .Knows, 1000.0) } else { Moves { ms: 1000.0, fix_ms: 1000.0 } }
+            lines.push(std.json.Value.parse("{\"id\":$i,\"turn\":${num(m.turn)},\"height\":${num(m.height)},\"ms\":1000.0,\"fix_turn\":${num(m.fix_turn)},\"fix_height\":${num(m.fix_height)},\"fix_ms\":1000.0,\"think\":300.0,\"fix_think\":400.0,\"error\":\"\"}")?)
+        }
+        let old = std.json.Value.parse("{\"version\":3,\"react_ms\":1000,\"seed\":1,\"calls\":50,\"players\":[{\"name\":\"a\",\"sniper\":100.0},{\"name\":\"b\"},{\"name\":\"c\"},{\"name\":\"some-model\",\"input\":\"text\",\"hits\":80.0}]}")?
+        assert aim_shots(old) == 40
+        let v = std.json.Value.parse(aim_result(old, lines))?
+        assert whole_at(v, "calls") == .Some(40)
+        let .Some(all) = v.get_view("players") else { fail std.NotFound {} }
+        let .Some(p) = all.at_view(3) else { fail std.NotFound {} }
+        assert number_at(p, "hits") == .Some(100.0) && p.get_view("sniper").is_none() && text_at(p, "name") == .Some("some-model")
+        // The replay has the same shots.
+        let replay = std.json.Value.parse(std.text.from_utf8_lossy(aim_again("some-model", 1, aim_shots(old), Round {}, lines)))?
+        assert replay.get_view("calls") is .Some(calls) && calls.len() == 40
+        // A new round is left as it is.
+        let new = std.json.Value.parse("{\"calls\":40,\"players\":[{\"name\":\"a\"}]}")?
+        assert aim_shots(new) == 40 && aim_result(new, lines) == std.json.Value.encode(new)
+    }
+}

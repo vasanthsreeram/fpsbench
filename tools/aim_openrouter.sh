@@ -10,8 +10,8 @@ esac
 round() {
   i=${1%%:*} m=${1#*:}; o=runs/${DIR:-aim}/$(basename "$m" | tr : -)-$i$TAG
   [ -e "$o/result.json" ] && { echo "$m ($i): already done"; return; }; mkdir -p "$o"
-  ${BIN:-./build/fpsbench} aim $ARGS --calls 50 --seed 1 --parallel 8 --slots http://127.0.0.1:18792/slot --provider systemone --endpoint http://127.0.0.1:18792/ --model "$m" --input "$i" --pictures http://127.0.0.1:18793/ --out-dir "$o" > "$o/log.txt" 2>&1
-  if grep -qE "stopped: |refused: |busy: |no picture|50 failed" "$o/log.txt" || [ ! -e "$o/result.json" ]; then
+  ${BIN:-./build/fpsbench} aim $ARGS --calls $(case $ARGS in *--still*) echo 50;; *) echo 40;; esac) --seed 1 --parallel 8 --slots http://127.0.0.1:18792/slot --provider systemone --endpoint http://127.0.0.1:18792/ --model "$m" --input "$i" --pictures http://127.0.0.1:18793/ --out-dir "$o" > "$o/log.txt" 2>&1
+  if grep -qE "stopped: |refused: |busy: |no picture|[45]0 failed" "$o/log.txt" || [ ! -e "$o/result.json" ]; then
     # A round that was cut off says nothing about the model.
     mkdir -p runs/_failed; f=runs/_failed/aim-$(basename "$o")-$(date +%s).txt; mv "$o/log.txt" "$f"; rm -f "$o/clicks.jsonl" "$o/result.json"; rmdir "$o"
     echo "$m ($i): no result kept: $(grep -A6 "First failure" "$f" | tr -d "\n" | cut -c1-260)"; return

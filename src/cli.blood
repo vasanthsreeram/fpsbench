@@ -1,7 +1,7 @@
 namespace fpsbench
 
 @derive(Eq)
-pub enum Mode { Match, Bench, ProbeVision, Exam, Range, Aim }
+pub enum Mode { Match, Bench, ProbeVision, Exam, Range, Aim, Sniper }
 
 pub struct Config {
     pub mode: Mode = .Match
@@ -68,6 +68,7 @@ pub const HELP: str = """
 
     USAGE:
       fpsbench [match|range|exam|bench|probe-vision] [OPTIONS]
+      fpsbench aim | sniper                                 moving targets, and one running person through a scope (docs/range.md)
       fpsbench film REPLAY.json --out-file VIDEO.mp4        (more with: fpsbench film --help)
       fpsbench site                                         a local website with all results (more with: fpsbench site --help)
 
@@ -110,10 +111,10 @@ pub const HELP: str = """
       --input <kind>           What the model sees in exam and range mode: text | picture | both (default: text)
       --plain                  Range mode asks only how far to turn to face the target, without a word about timing
       --pictures <folder>      Range mode shows these pictures, CALL-0.jpg and CALL-1.jpg, in place of its own simple ones
-      --react <ms>             Aim mode: every turn and shot happens this long after the look (default: 1000)
-      --coords                 Aim mode with pictures: the model names a place on the picture, not an angle
+      --react <ms>             Aim and sniper mode: every turn and shot happens this long after the look (default: 1000)
+      --coords                 Aim and sniper mode with pictures: the model names a place on the picture, not an angle
       --still                  Aim mode: the targets don't move, and no answer is too late
-      --slots <url>            Aim mode asks here for a free slot before each call, outside the measured time
+      --slots <url>            Aim and sniper mode ask here for a free slot before each call, outside the measured time
       --pause-ms <n>           Range mode waits this long before each call, outside the measured time
       --resume                 Exam and range mode keep earlier good answers in --out-dir and ask only the rest
       --parallel <n>           Questions at once in exam and range mode (default: 4)
@@ -161,6 +162,12 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
             }
             "aim" => {
                 c.mode = .Aim
+                i = 1
+            },
+            "sniper" => {
+                c.mode = .Sniper
+                c.calls = 50
+                c.seed = 1
                 i = 1
             },
             _ => {},
@@ -251,6 +258,11 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
             "--frames" => c.bench_frames = whole(key, v, 4294967295)?.to_u32(),
             _ => c.probe_steps = whole(key, v, 4294967295)?.to_u32(),
         }
+    }
+    if c.mode == .Sniper {
+        if !(c.input is "text" | "picture") { fail UsageError { why: "the sniper test takes --input text or --input picture" } }
+        if c.coords && c.input == "text" { fail UsageError { why: "--coords names a place on a picture, so it needs --input picture" } }
+        if c.model_given && c.input == "picture" && c.pictures.is_empty() { fail UsageError { why: "--input picture needs --pictures, the address of frontend/scripts/view_server.mjs" } }
     }
     if c.broadcast {
         c.tick_rate = 60

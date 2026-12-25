@@ -7,7 +7,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { makeMaterials } from './geo.js';
 import { Operator, ViewModel, operatorMaterials } from './operators.js';
-import { buildMap, makeSky, SUN } from './world.js';
+import { buildMap, LONG, makeSky, SUN, SUN_LONG } from './world.js';
 import { Effects } from './effects.js';
 
 const FALLBACK = [[48, 128, 255], [245, 158, 11], [34, 197, 94], [239, 68, 68], [168, 85, 247]];
@@ -185,10 +185,13 @@ export function createArenaEngine(canvas, container, callbacks) {
     scene.add(mapGroup);
     const cx = map.width / 2;
     const cz = map.depth / 2;
-    sun.position.copy(SUN).add(new THREE.Vector3(cx, 0, cz));
-    sun.target.position.set(cx, 0, cz);
+    const long = map.name === LONG;
+    // On the long range only the far end matters: that is where people run.
+    const mid = long ? map.depth - 26 : cz;
+    sun.position.copy(long ? SUN_LONG : SUN).add(new THREE.Vector3(cx, 0, mid));
+    sun.target.position.set(cx, 0, mid);
     const c = sun.shadow.camera;
-    const r = Math.hypot(map.width, map.depth) / 2 + 1;
+    const r = long ? 38 : Math.hypot(map.width, map.depth) / 2 + 1;
     Object.assign(c, { left: -r, right: r, top: r * 0.82, bottom: -r * 0.82, near: 5, far: 130 });
     c.updateProjectionMatrix();
   }
@@ -198,7 +201,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     for (const v of views) if (v) camera.remove(v.group);
     views = [];
     operators = st.replay.operators.map((op, i) => {
-      const o = new Operator({ ...op, color: colorOf(op, i) }, i, base);
+      const o = new Operator({ ...op, color: colorOf(op, i) }, i, base, st.replay.map.name === LONG && i > 0);
       const color = new THREE.Color().setRGB(...colorOf(op, i).map((x) => x / 255), THREE.SRGBColorSpace);
       const ring = new THREE.Mesh(
         new THREE.RingGeometry(0.4, 0.46, 40).rotateX(-Math.PI / 2),
@@ -265,8 +268,14 @@ export function createArenaEngine(canvas, container, callbacks) {
     } else {
       // Narrow screens need more distance to show the whole arena.
       const back = clamp(1.5 / camera.aspect, 1, 2);
-      camera.position.set(width / 2 + 19 * back, 27 * back, depth / 2 + 35 * back);
-      orbit.target.set(width / 2, 0, depth / 2 + 1);
+      if (st.replay.map.name === LONG) {
+        // From the side of the steps that people run on.
+        camera.position.set(width / 2 - 26 * back, 14 + 6 * back, depth - 50 - 22 * back);
+        orbit.target.set(width / 2, 5, depth - 28);
+      } else {
+        camera.position.set(width / 2 + 19 * back, 27 * back, depth / 2 + 35 * back);
+        orbit.target.set(width / 2, 0, depth / 2 + 1);
+      }
     }
     orbit.update();
   }
@@ -285,7 +294,8 @@ export function createArenaEngine(canvas, container, callbacks) {
 
   function moveCamera(dt, id, a) {
     for (const v of views) if (v) v.group.visible = false;
-    scene.fog.density = st.camMode === 'topdown' ? 0 : 0.0048;
+    const long = st.replay.map.name === LONG;
+    scene.fog.density = st.camMode === 'topdown' || long ? 0 : 0.0048;
     if (st.frozen) {
       lens(st.frozen.fov || 40);
       camera.position.set(...st.frozen.from);
@@ -314,7 +324,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     if (st.camMode === 'pov') {
       // As wide as the pictures the models get: 96 degrees across.
       const wide = clamp((2 * Math.atan(Math.tan((48 * Math.PI) / 180) / camera.aspect) * 180) / Math.PI, 40, 88);
-      lens((2 * Math.atan(Math.tan((wide * Math.PI) / 360) / st.zoom) * 180) / Math.PI, 0.02);
+      lens((2 * Math.atan(Math.tan((wide * Math.PI) / 360) / st.zoom) * 180) / Math.PI, long && st.zoom > 1.5 ? 0.5 : 0.02); // Far things need the finer depth.
       const down = a.dead >= 0 ? clamp(a.dead / 0.5, 0, 1) ** 2 : 0;
       const eye = lerp(lerp(1.6, 1.14, o.crouch), 0.22, down);
       camera.position.set(pos.x, pos.y + eye, pos.z);
@@ -464,6 +474,33 @@ export function createArenaEngine(canvas, container, callbacks) {
     st.snap = true;
   }
 
+  // On the long range the bullet can be followed: it needs up to a second. It leaves below the eye and gets to the crosshair.
+  const bullet = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color(7, 4.2, 1.4) }));
+  const streak = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0, 0.5), new THREE.MeshBasicMaterial({ color: new THREE.Color(5, 3, 1), transparent: true, opacity: 0.55, depthWrite: false }));
+  bullet.visible = streak.visible = false;
+  scene.add(bullet, streak);
+  const tail = new THREE.Vector3();
+  function placeBullet(r, t) {
+    const shot = r.bullet && !st.aside ? r.shots.findLast((s) => s.time <= t) : null;
+    const gone = shot ? (t - shot.time) * r.bullet : -1;
+    const long = shot ? Math.hypot(...shot.end.map((x, i) => x - shot.start[i])) : 0;
+    bullet.visible = streak.visible = !!shot && gone > 1 && gone < long;
+    if (!bullet.visible) return;
+    const at = (way, to) => {
+      const k = Math.max(0, way) / long;
+      to.set(...shot.start.map((x, i) => x + (shot.end[i] - x) * k));
+      to.y -= 0.9 * (1 - k) ** 2;
+      return to;
+    };
+    at(gone, bullet.position);
+    // Always a few pixels, however far away.
+    const size = (bullet.position.distanceTo(camera.position) * Math.tan((camera.fov * Math.PI) / 360) * 2) / Math.max(1, container.clientHeight);
+    bullet.scale.setScalar(size * 3.5);
+    streak.position.copy(bullet.position);
+    streak.lookAt(at(gone - 9, tail));
+    streak.scale.set(size * 3, size * 3, bullet.position.distanceTo(tail));
+  }
+
   function fire(shot, agents) {
     const o = operators[shot.shooter_id];
     if (!o) return;
@@ -476,6 +513,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     if (o.weapon.melee) return;
     const hit = agents.some((a) => a.alive && a.id !== shot.shooter_id && Math.hypot(a.pos[0] - goal.x, a.pos[2] - goal.z) < 0.75 && goal.y < a.pos[1] + 2);
     effects.flash(tip, own ? 0.1 : 0.4);
+    if (st.replay.bullet) return; // This one flies, see `placeBullet`.
     // From one's own eyes the bullet would fill the screen, so it starts a little ahead.
     if (own) tip.lerp(goal, Math.min(0.5, 2.5 / tip.distanceTo(goal)));
     effects.shot(tip, goal, o.color, hit);
@@ -562,6 +600,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     const focus = st.camMode === 'director' ? st.director : st.selected;
     moveCamera(dt, focus, now[focus]);
     camera.updateMatrixWorld();
+    placeBullet(r, t);
 
     const w = container.clientWidth;
     const h = container.clientHeight;

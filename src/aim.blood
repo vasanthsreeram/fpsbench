@@ -2,28 +2,27 @@ namespace fpsbench
 
 // The range, version 3 (`fpsbench aim`). A shot takes two moves, as with a mouse: a flick towards the target, then a
 // fresh and closer look, a small correction, and the shot. The game runs on during both answers. The model is not told
-// how fast a target moves, only where it was. In the sniper drill the bullet takes time to arrive.
+// how fast a target moves, only where it was. Until 26 December 2026 it had a fifth drill, for the sniper. `fpsbench sniper`
+// took its place, so its shots don't count any more, not in the saved rounds either (see `aim_result`).
 
 @derive(Copy, Eq)
-priv enum Way { Walking, Running, Surging, Curving, Sniper, Near, Far }
+priv enum Way { Walking, Running, Surging, Curving, Near, Far }
 
-const WAYS: [Way; 5] = [.Walking, .Running, .Surging, .Curving, .Sniper]
+const WAYS: [Way; 4] = [.Walking, .Running, .Surging, .Curving]
 /// Without movement, only the distance differs: 10 to 20 m, and 34 to 58 m through the scope.
 const STILL_WAYS: [Way; 2] = [.Near, .Far]
 
 priv fn Way.still(w: Way) -> bool { w is .Near | .Far }
-priv fn Way.scoped(w: Way) -> bool { w == .Sniper || w == .Far }
+priv fn Way.scoped(w: Way) -> bool { w == .Far }
 
-priv fn Way.name(w: Way) -> str { match w { .Walking => "walking", .Running => "running", .Surging => "surging", .Curving => "curving", .Sniper => "sniper", .Near => "near", .Far => "far" } }
+priv fn Way.name(w: Way) -> str { match w { .Walking => "walking", .Running => "running", .Surging => "surging", .Curving => "curving", .Near => "near", .Far => "far" } }
 
 /// The first look comes this many ticks after the targets are up, so there is a past to show.
 const AIM_LOOK: u64 = 66
 /// Both answers together may take this many seconds when the targets move. When they stand still, no answer is late.
 const AIM_PATIENCE: f32 = 4.0
-/// How far away and how high the levels are: three near ones, and three for the sniper.
+/// How far away and how high the levels are: three near ones, and three far ones for the scope.
 const TIERS: [(f32, f32); 6] = [(10.0, 0.0), (15.0, 2.0), (20.0, 4.7), (34.0, 9.0), (46.0, 13.0), (58.0, 17.0)]
-/// Meters a second.
-const BULLET: f32 = 120.0
 /// The flick is in whole degrees, the correction in fifths of a degree.
 const FLICK_TURN: i32 = 35
 const FLICK_LOW: i32 = -10
@@ -80,7 +79,7 @@ priv struct Landed { hit: Option<u64> = .None, right: bool = false, at_once: boo
 priv fn Path.at(p: Path, t: f32) -> Vec3 needs { Libm } {
     let (far, high) = TIERS[p.level]
     match p.way {
-        .Walking | .Running | .Sniper | .Near | .Far => {
+        .Walking | .Running | .Near | .Far => {
             // There and back at one speed.
             let lap = 4.0 * p.reach
             let s = p.start * lap + p.speed * t
@@ -101,12 +100,12 @@ priv fn make_tasks(seed: u64, count: u64, still: bool) -> Vec<Task> {
     let out: Vec<Task> = []
     for i in 0..count {
         let rng = Rng.new(seed_for(seed + 2000, i))
-        let way = if still { STILL_WAYS[i * 2 / count] } else { WAYS[i * 5 / count] }
+        let way = if still { STILL_WAYS[i * 2 / count] } else { WAYS[i * 4 / count] }
         let levels: Vec<u64> = if way.scoped() { [3, 4, 5] } else { [0, 1, 2] }
         for k in 1..3u64 { levels.swap(k, rng.below(k + 1)) }
         let paths: Vec<Path> = []
         for k in 0..3u64 {
-            let speed: f32 = match way { .Walking => rng.range(2.0, 3.0), .Running => rng.range(5.5, 7.0), .Surging => rng.range(6.0, 8.0), .Curving => rng.range(4.0, 6.0), .Sniper => rng.range(4.0, 6.5), .Near | .Far => 0.0 }
+            let speed: f32 = match way { .Walking => rng.range(2.0, 3.0), .Running => rng.range(5.5, 7.0), .Surging => rng.range(6.0, 8.0), .Curving => rng.range(4.0, 6.0), .Near | .Far => 0.0 }
             let reach: f32 = if way.scoped() { 9.5 } else { TIERS[levels[k]].0 * 0.45 }
             paths.push(Path { level: levels[k], way, reach, speed, start: rng.unit(), deep: if way == .Curving { rng.range(1.0, 1.6) } else { 0.0 } })
         }
@@ -163,32 +162,47 @@ priv fn away(yaw: f32, pitch: f32, p: Vec3) -> (f32, f32) needs { Libm } {
     (to_degrees(Libm.atan2(to.x, to.z)) - yaw, to_degrees(Libm.atan2(to.y, flat)) - pitch)
 }
 
-/// When a bullet that leaves at `t` reaches a target, in seconds after `t`.
-priv fn flight(way: Way, p: Path, t: f32) -> f32 needs { Libm } {
-    if way != .Sniper { return 0.0 }
-    let eye = AgentState.new(0, STAND, 0.0).eye()
-    let s: f32 = 0.0
-    for _ in 0..6u64 { s = chest_of(p.at(t + s)).dist(eye) / BULLET }
-    s
-}
-
-/// Which target a shot at `t` in this direction hits, and when. Each target is tested where it is when the bullet gets there.
-priv fn shoot(mut sim: Simulation, task: Task, t: f32, yaw: f32, pitch: f32) -> Option<(u64, f32, Hit)> needs { Libm } {
+/// Which target a shot at `t` in this direction hits. The bullet arrives at once.
+priv fn shoot(mut sim: Simulation, task: Task, t: f32, yaw: f32, pitch: f32) -> Option<(u64, Hit)> needs { Libm } {
     let eye = AgentState.new(0, STAND, 0.0).eye()
     let dir = forward_from_angles(to_radians(yaw), to_radians(pitch))
     let limit = sim.map.raycast(eye, dir, 85.0) ?? 85.0
-    let best: Option<(u64, f32, Hit)> = .None
+    let best: Option<(u64, Hit)> = .None
+    put_targets(mut sim, task, t)
     for i in 0..3u64 {
-        let s = flight(task.way, task.paths[i], t)
-        put_targets(mut sim, task, t + s)
         for k in 1..4u64 { sim.agents[k].alive = k == i + 1 }
         if sim.first_hit(0, eye, dir, limit) is .Some(h) {
             limit = h.dist
-            best = .Some((i, s, h))
+            best = .Some((i, h))
         }
     }
     for k in 1..4u64 { sim.agents[k].alive = true }
     best
+}
+
+/// How one shot went: the outcome, the ticks of the turn and of the shot, and what the shot hit.
+priv fn land_task(mut probe: Simulation, task: Task, m: Moves) -> (Landed, u64, u64, Option<(u64, Hit)>) needs { Libm } {
+    let r = Landed { late: !m.error.is_empty() || (!task.way.still() && (m.ms + m.fix_ms) / 1000.0 > AIM_PATIENCE.to_f64()) }
+    let whole = (AIM_PATIENCE * RANGE_RATE.to_f32()).to_u64()
+    let turned = AIM_LOOK + if r.late { std.num.min(ticks_of(m.ms), whole - 1) } else { ticks_of(m.ms) }
+    let fired = if r.late { AIM_LOOK + whole } else { turned + ticks_of(m.fix_ms) }
+    let (yaw, pitch) = (m.turn + m.fix_turn, m.height + m.fix_height)
+    let landing: Option<(u64, Hit)> = .None
+    if m.error.is_empty() {
+        let (a, b) = away(m.turn, m.height, chest_of(task.paths[task.target].at(at_tick(turned))))
+        r.flick_off = (a * a + b * b).sqrt()
+        if shoot(mut probe, task, at_tick(turned), yaw, pitch) is .Some(h) { r.at_once = h.0 == task.target }
+    }
+    if !r.late {
+        let (a, b) = away(yaw, pitch, chest_of(task.paths[task.target].at(at_tick(fired))))
+        r.off = (a * a + b * b).sqrt()
+        landing = shoot(mut probe, task, at_tick(fired), yaw, pitch)
+        if landing is .Some(h) {
+            r.hit = .Some(h.0)
+            r.right = h.0 == task.target
+        }
+    }
+    (move r, turned, fired, landing)
 }
 
 priv fn aim_replay(player: str, seed: u64) -> Replay { Replay.new(aim_sim(), [player.clone(), "target", "target", "target"], RANGE_RATE / 2, seed, true) }
@@ -203,37 +217,12 @@ priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay, roun
     for n in 0..tasks.len() {
         let task: view Task = tasks[n]
         let m: view Moves = moves[n]
-        let r = Landed { late: !m.error.is_empty() || (!task.way.still() && (m.ms + m.fix_ms) / 1000.0 > AIM_PATIENCE.to_f64()) }
+        let (r, turned, fired, landing) = land_task(mut probe, task, m)
         // How long the player needed, or in a round with a delay, when its moves counted.
         let spent = if r.late || task.way.still() { m.think + m.fix_think } else { m.ms + m.fix_ms }
-        let whole = (AIM_PATIENCE * RANGE_RATE.to_f32()).to_u64()
         let look = AIM_LOOK
-        let turned = look + if r.late { std.num.min(ticks_of(m.ms), whole - 1) } else { ticks_of(m.ms) }
-        let fired = if r.late { look + whole } else { turned + ticks_of(m.fix_ms) }
         let (yaw, pitch) = (m.turn + m.fix_turn, m.height + m.fix_height)
         let lands = fired
-        let landing: Option<(u64, f32, Hit)> = .None
-        if m.error.is_empty() {
-            let (a, b) = away(m.turn, m.height, chest_of(task.paths[task.target].at(at_tick(turned))))
-            r.flick_off = (a * a + b * b).sqrt()
-            if shoot(mut probe, task, at_tick(turned), yaw, pitch) is .Some(h) && task.way != .Sniper { r.at_once = h.0 == task.target }
-            if task.way == .Sniper {
-                let s = flight(task.way, task.paths[task.target], at_tick(turned))
-                r.at_once = shoot(mut probe, task, at_tick(turned), yaw, pitch) is .Some(h) && h.0 == task.target && s > 0.0
-            }
-        }
-        if !r.late {
-            let s = flight(task.way, task.paths[task.target], at_tick(fired))
-            let (a, b) = away(yaw, pitch, chest_of(task.paths[task.target].at(at_tick(fired) + s)))
-            r.off = (a * a + b * b).sqrt()
-            lands = fired + (s * RANGE_RATE.to_f32()).round().to_u64()
-            landing = shoot(mut probe, task, at_tick(fired), yaw, pitch)
-            if landing is .Some(h) {
-                r.hit = .Some(h.0)
-                r.right = h.0 == task.target
-                lands = fired + (h.1 * RANGE_RATE.to_f32()).round().to_u64()
-            }
-        }
         for i in 1..4u64 {
             sim.agents[i].alive = true
             sim.agents[i].hp = 1.0
@@ -268,14 +257,14 @@ priv fn play_tasks(tasks: Vec<Task>, moves: Vec<Moves>, mut replay: Replay, roun
             if t == fired && !r.late {
                 let eye = sim.agents[0].eye()
                 let dir = forward_from_angles(to_radians(yaw), to_radians(pitch))
-                let end = if landing is .Some(h) { h.2.dist } else { sim.map.raycast(eye, dir, 85.0) ?? 85.0 }
+                let end = if landing is .Some(h) { h.1.dist } else { sim.map.raycast(eye, dir, 85.0) ?? 85.0 }
                 sim.agents[0].muzzle_flash = 0.06
                 sim.agents[0].weapon.recoil_kick = 1.0
                 sim.agents[0].stats.shots_fired += 1
                 sim.tracers.push(Tracer { start: eye.add(dir.scale(0.65)).sub(vec3(0.0, 0.08, 0.0)), end: eye.add(dir.scale(end)), color: [255, 224, 72], ttl: 0.12 })
             }
             if t == lands && landing is .Some(h) {
-                if sim.damage(0, Hit { victim: h.0 + 1, dist: h.2.dist, headshot: h.2.headshot }, .Vandal) is .Some(k) { fallen.push(k) }
+                if sim.damage(0, Hit { victim: h.0 + 1, dist: h.1.dist, headshot: h.1.headshot }, .Vandal) is .Some(k) { fallen.push(k) }
                 for i in 1..4u64 { if !sim.agents[i].alive { sim.agents[i].respawn_timer = 1000000.0 } }
             }
             for k in kills { fallen.push(k) }
@@ -328,7 +317,6 @@ priv fn aim_text(task: Task, look: u64, yaw: f32, pitch: f32, second: bool, numb
         if second { out.push(if task.way.scoped() { " I look through the scope, 4 times closer." } else { " I look through the sight, 2 times closer." }) }
     }
     if !still { out.push(if second { " The shot goes off $soon from now." } else { " The turn is done $soon from now. Then I look again." }) }
-    if task.way == .Sniper { out.push(" The bullet flies straight at ${fixed(BULLET, 0)} m a second, so after the shot it needs more time to arrive: the distance divided by ${fixed(BULLET, 0)}, in seconds.") }
     out
 }
 
@@ -554,8 +542,7 @@ priv fn aim_robot(task: Task, g: Guess, react_ms: f64) -> Moves needs { Libm } {
     let second = at_tick(AIM_LOOK + ticks_of(react_ms))
     let (a, b) = away(0.0, 0.0, chest_of(guess_at(g, p, first, react)))
     let (turn, height) = (whole_degree(a, -FLICK_TURN, FLICK_TURN), whole_degree(b, FLICK_LOW, FLICK_HIGH))
-    let fly = if g == .Still { 0.0 } else { flight(task.way, p, second + react) }
-    let (c, d) = away(turn, height, chest_of(guess_at(g, p, second, react + fly)))
+    let (c, d) = away(turn, height, chest_of(guess_at(g, p, second, react)))
     let think: f64 = if task.way.still() { 0.0 } else { react_ms }
     let acts = if task.way.still() { ROBOT_PAUSE } else { react_ms }
     Moves { turn, height, ms: acts, fix_turn: closest(fix_sizes(FIX_TURNS), c), fix_height: closest(fix_sizes(FIX_HEIGHTS), d), fix_ms: acts, think, fix_think: think }
@@ -597,7 +584,7 @@ priv fn look_json(o: Round, task: Task, second: bool, look: u64, yaw: f32, pitch
     let p = task.paths[task.target]
     let zoom = zoom_of(task, second)
     let then = at_tick(look + ticks_of(o.react_ms.to_f64()))
-    let need = away(yaw, pitch, chest_of(p.at(then + if second { flight(task.way, p, then) } else { 0.0 })))
+    let need = away(yaw, pitch, chest_of(p.at(then)))
     let need_cell = if o.coords { cell_json(turn_to_cell(yaw, pitch, zoom.to_f32(), need.0, need.1)) } else { "null" }
     let out = "{\"zoom\":$zoom,\"need\":${pair(need.0, need.1)},\"need_cell\":$need_cell"
     if failed { out.push(",\"picked\":null") } else {
@@ -640,23 +627,60 @@ priv fn asked_json(o: Round) -> str {
     "{\"numbers\":${o.input != "picture"},\"pictures\":[${std.text.join(ago, ",")}],\"answer\":\"${if o.coords { "coordinates" } else { "angles" }}\",\"react_ms\":${o.delay()},\"still\":${o.still},\"lists\":[${std.text.join(lists, ",")}]}"
 }
 
-/// A saved round played again from its moves, for the viewer.
-pub fn aim_again(player: str, seed: u64, count: u64, round: Round, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
+/// The saved moves of a round.
+priv fn moves_of(lines: Vec<std.json.Value>, count: u64, still: bool) -> Vec<Moves> {
     let moves: Vec<Moves> = [Moves { error: "no answer" } for _ in 0..count]
     for v in lines {
         let id = whole_at(v, "id") ?? count
         if id < count { moves[id] = Moves { turn: (number_at(v, "turn") ?? 0.0), height: (number_at(v, "height") ?? 0.0), ms: (number_at(v, "ms") ?? 0.0).to_f64(), fix_turn: (number_at(v, "fix_turn") ?? 0.0), fix_height: (number_at(v, "fix_height") ?? 0.0), fix_ms: (number_at(v, "fix_ms") ?? 0.0).to_f64(), error: text_at(v, "error") ?? "", think: (number_at(v, "think") ?? 0.0).to_f64(), fix_think: (number_at(v, "fix_think") ?? 0.0).to_f64() } }
     }
     // The first still rounds were saved with a delay of one second. It made no difference, so it is left out here.
-    if round.still {
+    if still {
         for m in mut moves {
             m.ms = at_once(m.think)
             if m.fix_ms > 0.0 { m.fix_ms = at_once(m.fix_think) }
         }
     }
+    moves
+}
+
+/// A saved round played again from its moves, for the viewer.
+pub fn aim_again(player: str, seed: u64, count: u64, round: Round, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
     let replay = aim_replay(player, seed)
-    let (_, end) = play_tasks(make_tasks(seed, count, round.still), moves, mut replay, .Some(round.clone()))
+    let (_, end) = play_tasks(make_tasks(seed, count, round.still), moves_of(lines, count, round.still), mut replay, .Some(round.clone()))
     replay.whole(end)
+}
+
+/// Whether a saved round still has the old sniper drill in it: its last fifth.
+priv fn has_old_drill(v: std.json.Value) -> bool { v.get_view("players") is .Some(all) && all.at_view(0) is .Some(p) && p.get_view("sniper").is_some() }
+
+/// How many shots of a saved round count.
+pub fn aim_shots(v: std.json.Value) -> u64 {
+    let all = whole_at(v, "calls") ?? 50
+    if has_old_drill(v) { all * 4 / 5 } else { all }
+}
+
+/// The result of a saved round, for the site. One with the old sniper drill is worked out again from the saved moves, and
+/// only from the shots that still count. This is the one place that does so: the replays use the same shots.
+pub fn aim_result(v: std.json.Value, lines: Vec<std.json.Value>) -> str needs { Libm } {
+    if !has_old_drill(v) { return std.json.Value.encode(v) }
+    let (seed, count, react_ms) = (whole_at(v, "seed") ?? 1, aim_shots(v), whole_at(v, "react_ms") ?? 1000)
+    let tasks = make_tasks(seed, count, false)
+    let rows: Vec<str> = []
+    for (name, g) in AIM_ROBOTS {
+        let moves: Vec<Moves> = [aim_robot(t, g, react_ms.to_f64()) for t in tasks]
+        rows.push(aim_row(name, "", tasks, moves, land_tasks(tasks, moves)).1.clone())
+    }
+    if v.get_view("players") is .Some(all) && all.len() > AIM_ROBOTS.len() && all.at_view(all.len() - 1) is .Some(p) {
+        let moves = moves_of(lines, count, false)
+        rows.push(aim_row(text_at(p, "name") ?? "", text_at(p, "input") ?? "", tasks, moves, land_tasks(tasks, moves)).1.clone())
+    }
+    "{\"version\":3,\"react_ms\":$react_ms,\"still\":false,\"seed\":$seed,\"calls\":$count,\"players\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn land_tasks(tasks: Vec<Task>, moves: Vec<Moves>) -> Vec<Landed> needs { Libm } {
+    let probe = aim_sim()
+    [land_task(mut probe, tasks[i], moves[i]).0.clone() for i in 0..tasks.len()]
 }
 
 pub fn aim_robot_again(which: u64, seed: u64, count: u64, still: bool, react_ms: f64) -> std.bytes.Bytes needs { Libm } {
@@ -700,6 +724,13 @@ pub fn run_aim(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, 
 }
 
 priv fn report_aim(name: str, input: str, tasks: Vec<Task>, moves: Vec<Moves>, landed: Vec<Landed>) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (line, row) = aim_row(name, input, tasks, moves, landed)
+    std.sys.Stdio.write_out(line)?
+    row
+}
+
+/// The scores of a player, as a line to print and as JSON.
+priv fn aim_row(name: str, input: str, tasks: Vec<Task>, moves: Vec<Moves>, landed: Vec<Landed>) -> (str, str) {
     let (hits, wrong, failed, at_once, late) = (0u64, 0u64, 0u64, 0u64, 0u64)
     let flick: Vec<f64> = []
     let off: Vec<f64> = []
@@ -737,6 +768,5 @@ priv fn report_aim(name: str, input: str, tasks: Vec<Task>, moves: Vec<Moves>, l
     times.sort()
     let n = landed.len()
     let label = if input.is_empty() { name.clone() } else { "$name ($input)" }
-    std.sys.Stdio.write_out("${left(label, 38)} ${right("${fixed(percent(hits, n), 0)}%", 5)}  ${std.text.join(cells, "")} ${right(fixed64(at_share(flick, 0.5), 1), 10)} ${right(fixed64(at_share(off, 0.5), 1), 10)} ${right(fixed64(at_share(times, 0.5), 0), 11)}${if failed > 0 { "   $failed failed" } else { "" }}${if late > 0 { "   $late late" } else { "" }}\n")?
-    "{\"name\":${quoted(name)},\"input\":\"$input\",\"hits\":${num(percent(hits, n))},${std.text.join(drills, ",")},\"aim_only\":${num(percent(at_once, n))},\"wrong_target\":$wrong,\"flick_off\":${num64(at_share(flick, 0.5))},\"off_deg\":${num64(at_share(off, 0.5))},\"p50_ms\":${num64(at_share(times, 0.5))},\"p95_ms\":${num64(at_share(times, 0.95))},\"late\":$late,\"failed\":$failed}"
+    ("${left(label, 38)} ${right("${fixed(percent(hits, n), 0)}%", 5)}  ${std.text.join(cells, "")} ${right(fixed64(at_share(flick, 0.5), 1), 10)} ${right(fixed64(at_share(off, 0.5), 1), 10)} ${right(fixed64(at_share(times, 0.5), 0), 11)}${if failed > 0 { "   $failed failed" } else { "" }}${if late > 0 { "   $late late" } else { "" }}\n", "{\"name\":${quoted(name)},\"input\":\"$input\",\"hits\":${num(percent(hits, n))},${std.text.join(drills, ",")},\"aim_only\":${num(percent(at_once, n))},\"wrong_target\":$wrong,\"flick_off\":${num64(at_share(flick, 0.5))},\"off_deg\":${num64(at_share(off, 0.5))},\"p50_ms\":${num64(at_share(times, 0.5))},\"p95_ms\":${num64(at_share(times, 0.95))},\"late\":$late,\"failed\":$failed}")
 }

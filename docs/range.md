@@ -3,6 +3,7 @@
 How the two range tests work, what each model is given, how to run them, and what is known to be wrong with them.
 December 2026. **Version 3** (`fpsbench aim`, the tab Moving on the site) is the main test, and version 2 was the step before it. **Version 1** (`fpsbench
 range`, the tab Easy) came first and is described after it. Their scores must not be compared.
+**The sniper test** (`fpsbench sniper`) is a test of its own, with its own section below. It replaces the sniper drill of version 3.
 
 # Version 3: everything after exactly one second
 
@@ -15,27 +16,45 @@ came within 0.1 seconds of the typical time. So now:
 - Each picture has its time on it: 0.50 s AGO, 0.25 s AGO, NOW.
 - The correction reaches as far as the first turn: steps of 0.2 degrees near the crosshair, then 0.5, then 1 (to 35 degrees).
 
-Movement, shots, pictures and the bullet are as in version 2 below. The run is `fpsbench aim`; the rounds are in `runs/aim`.
+**These scores changed on 26 December 2026.** Until then the round had 50 shots, and the last 10 were a sniper drill. That drill did
+not show if a model can work out where somebody will be: the first look had no scope, and the target turned around on a short
+lane. The sniper test below took its place. The 10 shots were taken out of all saved rounds, and everything was worked out again from
+the saved answers to the other 40 (`aim_result` in `src/aim.blood`). No model was asked again. A round now has 40 shots, so one shot is 2.5 points.
+The files in `runs/aim` still have the old numbers. Moving and shooting are as in version 2 below. The run is `fpsbench aim`; the rounds are in `runs/aim`.
 
-| Player | Input | Hits | Walking | Running | Surging | Curving | Sniper | First turn off | Shot off | Time to think |
-|---|---|---|---|---|---|---|---|---|---|---|
-| robot: knows the path | | 100% | 100% | 100% | 100% | 100% | 100% | 0.5 | 0.2 | |
-| robot: works out the speed from the last two positions | | 62% | 100% | 80% | 20% | 10% | 100% | 0.7 | 0.4 | |
-| robot: aims where the target is | | 0% | 0% | 0% | 0% | 0% | 0% | 9.7 | 11.6 | |
-| Gemini Decision 2 | text | 20% | 70% | 10% | 0% | 20% | 0% | 2.4 | 4.8 | 0.32 s |
-| Jev 1.16 | text | 4% | 20% | 0% | 0% | 0% | 0% | 7.4 | 13.3 | 0.26 s |
-| Jev 1.16 | picture | 4% | 10% | 0% | 0% | 10% | 0% | 10.1 | 9.5 | 0.58 s, 3 late |
-| D1.3 | text | 2% | 10% | 0% | 0% | 0% | 0% | 12.0 | see site | 2 late |
-| Guardian 1 | text | 2% | 10% | 0% | 0% | 0% | 0% | 16.2 | 15.3 | 0.29 s |
-| Guardian 1 | picture | 0% | 0% | 0% | 0% | 0% | 0% | 15.5 | 15.4 | 0.79 s, 17 late |
+One second for each answer:
+
+| Player | Input | Hits | Walking | Running | Surging | Curving | First turn off | Shot off | Time to think |
+|---|---|---|---|---|---|---|---|---|---|
+| robot: knows the path | | 100% | 100% | 100% | 100% | 100% | 0.5 | 0.2 | |
+| robot: works out the speed from the last two positions | | 52.5% | 100% | 80% | 20% | 10% | 2.1 | 1.2 | |
+| robot: aims where the target is | | 0% | 0% | 0% | 0% | 0% | 12.0 | 13.7 | |
+| Gemini Decision 2 | text | 25% | 70% | 10% | 0% | 20% | 2.6 | 4.8 | 0.32 s |
+| Jev 1.16 | picture | 5% | 10% | 0% | 0% | 10% | 11.8 | 12.5 | 0.58 s, 3 late |
+| Jev 1.16 | text | 5% | 20% | 0% | 0% | 0% | 10.9 | 14.3 | 0.26 s |
+| D1.3 | text | 2.5% | 10% | 0% | 0% | 0% | 15.1 | 14.5 | 0.40 s, 1 late |
+| Guardian 1 | text | 2.5% | 10% | 0% | 0% | 0% | 18.0 | 15.1 | 0.29 s |
+| Guardian 1 | picture | 0% | 0% | 0% | 0% | 0% | 15.5 | 15.4 | 0.79 s, 16 late |
+
+Half a second (`--react 500`):
+
+| Player | Input | Hits | Walking | Running | Surging | Curving | First turn off | Shot off | Time to think |
+|---|---|---|---|---|---|---|---|---|---|
+| robot: knows the path | | 100% | 100% | 100% | 100% | 100% | 0.4 | 0.1 | |
+| robot: works out the speed from the last two positions | | 55% | 80% | 80% | 30% | 30% | 1.1 | 0.9 | |
+| robot: aims where the target is | | 0% | 0% | 0% | 0% | 0% | 6.4 | 6.9 | |
+| Gemini Decision 2 | text | 37.5% | 50% | 30% | 20% | 50% | 1.8 | 2.1 | 0.34 s, 7 late |
+| Jev 1.16 | text | 17.5% | 50% | 0% | 10% | 10% | 2.6 | 6.1 | 0.26 s |
+| D1.3 | text | 2.5% | 0% | 10% | 0% | 0% | 5.8 | 6.5 | 0.42 s, 9 late |
+| Guardian 1 | text | 2.5% | 0% | 0% | 0% | 10% | 15.1 | 13.2 | 0.29 s, 1 late |
 
 What the answers show:
 
-- **Gemini aims ahead on the first turn:** 2.4 degrees off, against 9.7 for aiming at where the target is. It hits most
-  walking targets, but no surging and no sniper ones. This is one round of 50 shots.
-- **There is a small sign that Jev aims ahead on the first turn:** 7.4 degrees off, against 9.7 for aiming at where the
-  target is. It was closer on only 30 of the 50 shots, so this is not firm.
-- **Its correction does not:** the shot is 13.3 degrees off, worse than not aiming ahead (11.6).
+- **Gemini aims ahead on the first turn:** 2.6 degrees off, against 12.0 for aiming at where the target is. It hits most
+  walking targets, but no surging ones. This is one round of 40 shots.
+- **There is no sign any more that Jev aims ahead:** its first turn is 10.9 degrees off, against 12.0 for aiming at where the
+  target is, and it was closer on 20 of the 40 shots. That is what luck gives. The sign seen earlier came from the sniper drill.
+- **Its correction does not:** the shot is 14.3 degrees off, worse than not aiming ahead (13.7).
 - **Guardian is confused by the wording with `text`:** it often answers a turn of 1.0 and a height of 0, as if it copied
   "1.00 second". In version 2 it got the heights right.
 - One second is long: targets move about 10 degrees in it. So these scores can't be compared with version 2.
@@ -61,6 +80,128 @@ The game then turns the crosshair to the middle of that cell.
 - No picture round hit a wrong target. The models find the target, but most can't turn its place into an angle.
 - With numbers, D1.3 and Guardian are close after the first turn (0.5 and 0.7 degrees off), and the correction makes it worse
   (0.8 and 2.5).
+
+# The sniper test: work out where the person will be
+
+`fpsbench sniper`. One person, one look, one answer, one shot. It replaces the sniper drill of `fpsbench aim`. That drill
+did not test what it should: the first look was not through the scope, there were two turns and three people, and the
+target ran back and forth on a short lane, so a shot could fail because of the turning point. The old drill is gone from the code and from all scores of version 3.
+
+**This is three tests, not one.** Each has its own table and its own ranking. Never put their scores side by side:
+
+| Test | The model gets | It answers | What it shows |
+|---|---|---|---|
+| Angles | three pictures | how far to turn | does it know how far to turn, a sense of the real space |
+| Coordinates | three pictures with a grid | a column and a row | can it point at the right place in the picture |
+| Numbers | the person's angles in words | how far to turn | can it do the sum, without seeing |
+
+## The rules
+
+- The view is through the scope from the start, 8 times closer. A picture is 768 x 432 and 15.8 degrees wide.
+- One person runs straight across at one speed, 2 to 5 m/s, to the left or to the right, 80, 100 or 120 m away. The person never turns
+  or stops until after the bullet lands, and nothing on the range is in front of them. They are 43 to 64 pixels
+  tall and cross 6 to 22% of the picture in a second.
+- The shot goes off **exactly 1 second** after the look (`--react`, in milliseconds). An earlier answer waits, a later one is a miss.
+- Then the bullet flies straight at 120 m/s, so it lands 0.67 to 1 second later. No drop, no spread, no aim help.
+- The scope points at a random place, so that the person is in every picture and still in it when the bullet lands. In 18
+  of the 50 shots the person has already run past the crosshair at the look, and in 8 the bullet lands before they reach it.
+- 50 shots, seed 1: a third at each distance, half to each side, all speeds equally often.
+
+## What the model gets
+
+Always: that the person never turns or changes speed, the distance in meters, the 1 second, and the speed of the bullet. It is never told how
+fast the person runs.
+
+- `--input picture`: the view 1 second ago, 0.5 seconds ago and now, with the time on each. The scope does not move in between. Along the edges are
+  degrees from the crosshair, or with `--coords` the numbers of 96 columns and 54 rows. Nothing is drawn over the person.
+- `--input text`: the person's angles from the crosshair 1, 0.75, 0.5 and 0.25 seconds ago and now, to 0.01 degrees.
+
+## What it answers
+
+- **Angles:** 7.2 degrees to each side in steps of 0.2 (73 choices), and 2.6 up or down in steps of 0.2 (27 choices). At 120 m a step
+  is 0.42 m, so the best choice is never more than 0.21 m off. The body is 0.34 m wide to each side of its middle.
+- **Coordinates:** 96 columns and 54 rows. The shot goes to the middle of the cell. At 120 m a cell is 0.35 m, so the best one is
+  never more than 0.17 m off.
+
+Both lists reach every place that is needed in any shot, and they are the same for every shot, so they give nothing away.
+
+## The robots
+
+They show that each test measures what it should. 50 shots, seed 1:
+
+**Angles**
+
+| Robot | Hits | Off by | Ahead |
+|---|---|---|---|
+| knows the path | 100% | 0.08 deg | 0.0 m |
+| works out the speed | 100% | 0.08 deg | 0.0 m |
+| guesses the speed | 16% | 0.74 deg | +0.1 m |
+| leads for 1 second, forgets the bullet | 0% | 1.66 deg | -2.8 m |
+| aims where the person is | 0% | 3.77 deg | -6.3 m |
+| always aims at the middle | 0% | 3.37 deg | -5.4 m |
+
+**Coordinates**
+
+| Robot | Hits | Off by | Ahead |
+|---|---|---|---|
+| knows the path | 100% | 0.07 deg | 0.0 m |
+| works out the speed | 100% | 0.07 deg | 0.0 m |
+| guesses the speed | 10% | 0.77 deg | +0.3 m |
+| leads for 1 second, forgets the bullet | 0% | 1.65 deg | -2.8 m |
+| aims where the person is | 0% | 3.88 deg | -6.3 m |
+| always aims at the middle | 0% | 3.37 deg | -5.4 m |
+
+**Numbers**
+
+| Robot | Hits | Off by | Ahead |
+|---|---|---|---|
+| knows the path | 100% | 0.08 deg | 0.0 m |
+| works out the speed | 100% | 0.08 deg | 0.0 m |
+| guesses the speed | 16% | 0.74 deg | +0.1 m |
+| leads for 1 second, forgets the bullet | 0% | 1.66 deg | -2.8 m |
+| aims where the person is | 0% | 3.74 deg | -6.3 m |
+| always aims at the middle | 0% | 3.37 deg | -5.4 m |
+
+"Works out the speed" gets only what a model gets: places to a whole pixel, or angles to 0.01 degrees. It hits every
+shot, so rounding is not what makes a model miss. A small program that looks only at the three JPEGs of each request hit 50
+of 50 with coordinates and 49 with angles.
+
+How to read a score of a model:
+
+- **"Guesses the speed"** shows what a guess is worth: it always takes the middle speed, 3.5 m/s, and does the rest right. That hits 8 of 50
+  with angles and 5 with coordinates. The best guess, picked afterwards, hits 9. Only a score well above that shows that a model sees how fast the person runs.
+- With coordinates, a model that reads places only to a whole column still hits about 35 of the 50 shots (a calculation). It takes a finer eye to get all.
+- One answer for all shots, the best one picked afterwards, hits 5 of 50 at most.
+
+## The numbers in a result
+
+- **Off by:** how far the aim was from the chest at the landing, in degrees, the middle value.
+- **Ahead:** the same along the way the person runs, in degrees and in meters on the lane. Less than 0 is **behind** the person: the model leads too little.
+- **Lead:** 0% aims where the person is at the look, 100% where they are at the landing. A model that forgets the bullet gets about 55%.
+
+## How to run it
+
+    fpsbench site --port 8790
+    CHROME=/path/to/chrome node frontend/scripts/view_server.mjs http://127.0.0.1:8790 18793
+    ITEM=KEY tools/sniper_openrouter.sh angles:MODEL coords:MODEL text:MODEL ...
+
+Both the site and the view server have to be from this version. The rounds go to `runs/sniper/MODEL-angles`, `MODEL-coords` and `MODEL-text`.
+Without a model, `fpsbench sniper --input picture [--coords] --out-dir FOLDER` shows the robots.
+
+## On the website
+
+The tab Sniper shows the robots under each setting even before a model has a round. A new round in `runs/sniper` shows up by itself.
+The public copy (`tools/export_site.py`) has the rounds and the robots too.
+
+## Limits
+
+- One shot is 2 points, so differences of a few points mean little.
+- A request must stay below 131,071 bytes. The view server takes the best JPEG quality with which the three pictures fit: 55 to 70 with
+  the grid and 70 to 82 without it. The largest request with seed 1 has 130,489 bytes.
+- All shots look alike: the same range, light and person. Only the distance, the direction, the place and the speed change.
+- The range has no haze and its sun is behind the player, so people far away are as clear as near ones. That is on purpose: the test is about time, not about bad sight.
+- The person runs to the right and to the left equally often, but the landing place is more often on the far side of the crosshair, because
+  the whole way has to fit into the picture.
 
 # Version 2: after the model's own answer time
 

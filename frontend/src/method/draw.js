@@ -68,7 +68,7 @@ function shape(g, cam, points, color) {
 
 const SIDE = 11.4, BACK = 64, FRONT = -3.4;
 /** A person. `step` moves the legs, `down` is how far it has fallen, from 0 to 1. */
-function person(g, cam, foot, color, { step = 0, side = 0, down = 0, ghost = false } = {}) {
+export function person(g, cam, foot, color, { step = 0, side = 0, down = 0, ghost = false } = {}) {
   const p = cam.turn(foot);
   if (p[2] < NEAR) return;
   const [x, y] = cam.flat(p);

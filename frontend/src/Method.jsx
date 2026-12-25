@@ -4,6 +4,7 @@ import Shot from './method/Shot';
 import Ahead from './method/Ahead';
 import Moves from './method/Moves';
 import Ways from './method/Ways';
+import Sniper from './method/Sniper';
 import { createRobots } from './method/Robots';
 
 export const SECTIONS = [
@@ -11,6 +12,7 @@ export const SECTIONS = [
   ['shot', 'One shot, step by step'],
   ['input', 'What the model gets and answers'],
   ['movements', 'How the targets move'],
+  ['sniper', 'The sniper test'],
   ['robots', 'Robots to compare with'],
   ['numbers', 'How to read the numbers'],
   ['limits', 'What this can\'t tell you'],
@@ -33,6 +35,8 @@ export default function Method(props) {
   );
   const steady = () => second()?.[1];
   const robots = createRobots();
+  // The scores of the sniper robots, by test: with numbers, with angles from pictures and with coordinates.
+  const sniper = (robot) => { const all = [...new Set((props.board?.sniper_robots || []).map((r) => percent(r.players[robot]?.hits)))]; return all.length ? all.join(' or ') : '…'; };
 
   return (
     <article class="method">
@@ -43,7 +47,7 @@ export default function Method(props) {
         <section id="question">
           <h3>What is tested</h3>
           <p>A decision model does not write text. It gets a situation, a question and a list of answers, and it picks from the list.</p>
-          <p>Here the situation is a range with three targets: orange, green and purple. One color is called, and the model must hit that target. The question is how far to turn. The list is long: the first turn alone has 71 choices for left and right, and 31 for up and down.</p>
+          <p>In most tests the situation is a range with three targets: orange, green and purple. One color is called, and the model must hit that target. The question is how far to turn. The list is long: the first turn alone has 71 choices for left and right, and 31 for up and down.</p>
           <p>So the model has to find the right target, read where it is, and pick the right angle. If the target moves, it also has to work out where the target will be.</p>
         </section>
 
@@ -91,16 +95,26 @@ export default function Method(props) {
 
         <section id="movements">
           <h3>How the targets move</h3>
-          <p>A moving round has 50 shots, 10 for each of these five movements.</p>
+          <p>A moving round has 40 shots, 10 for each of these four movements.</p>
           <Moves />
-          <p>In every shot the three targets are at three different distances: 10, 15 and 20 meters. For sniper shots they are at 34, 46 and 58 meters. The sniper bullet flies at 120 meters a second, and the model is told so. All other shots arrive at once.</p>
+          <p>In every shot the three targets are at three different distances: 10, 15 and 20 meters. The shot arrives at once.</p>
           <p>Every path repeats. Nothing is random once the targets are up, so it is always possible to predict where they go.</p>
-          <p>A still round also has 50 shots: 25 at the near distances, and 25 at the far ones through the scope.</p>
+          <p>A still round has 50 shots: 25 at these distances, and 25 at 34, 46 and 58 meters through the scope.</p>
+        </section>
+
+        <section id="sniper">
+          <h3>The sniper test</h3>
+          <p>Far away, one person runs straight past. The model sees them through a scope, 8 times closer, looks once and shoots once. It has to work out where the person will be when the bullet lands.</p>
+          <Sniper />
+          <p>The person is 80, 100 or 120 meters away and runs at 2 to 5 meters a second. The shot goes off 1 second after the look. The bullet flies at 120 meters a second, so it needs another 0.7 to 1 second. The model is told all of this, except how fast the person runs. That it has to see.</p>
+          <p>A round has 50 shots. There are three separate tests, and their scores don't mix: pictures answered with angles, pictures answered with coordinates, and numbers answered with angles.</p>
+          <p>The robot that works out the speed hits {sniper(1)}. One that forgets the flight of the bullet hits {sniper(3)}. One that only guesses the speed, and does the rest right, hits {sniper(2)}. So only a score well above that shows that a model sees how fast the person runs.</p>
+          <p><b>Behind by</b> and <b>Ahead by</b> say where the bullet landed, in meters along the way the person runs. Behind means that the model aimed too little ahead.</p>
         </section>
 
         <section id="robots">
           <h3>Robots to compare with</h3>
-          <p>Three simple programs shoot at the same targets. They follow the same rules as the models, and always act in time. Their scores help to judge the scores of the models.</p>
+          <p>Three simple programs shoot at the same targets in the moving and the still test. They follow the same rules as the models, and always act in time. Their scores help to judge the scores of the models.</p>
           <table class="robots" ref={robots.root}>
             <thead><tr><th>Robot</th><For each={tests()}>{([name]) => <th class="num">{name}</th>}</For></tr></thead>
             <tbody>
@@ -114,7 +128,7 @@ export default function Method(props) {
           </table>
           <robots.Tools />
           <Show when={steady()}>
-            <p>With 1 second to wait, the robot that works out the speed hits {percent(steady().walking)} of the walking targets, {percent(steady().running)} of the running ones, {percent(steady().surging)} of the surging ones, {percent(steady().curving)} of the curving ones and {percent(steady().sniper)} of the sniper shots. Surging and curving targets do not keep one speed.</p>
+            <p>With 1 second to wait, the robot that works out the speed hits {percent(steady().walking)} of the walking targets, {percent(steady().running)} of the running ones, {percent(steady().surging)} of the surging ones and {percent(steady().curving)} of the curving ones. Surging and curving targets do not keep one speed.</p>
           </Show>
         </section>
 
@@ -128,21 +142,22 @@ export default function Method(props) {
             <dt>Shot off</dt>
             <dd>The same for the shot itself. Late shots are left out, because they were never fired.</dd>
             <dt>Each answer</dt>
-            <dd>The middle value of the time for one answer. There are two answers in a shot. For cloud models it normally includes the way there and back over the network.</dd>
+            <dd>The middle value of the time for one answer. There are two answers in a shot, and one in the sniper test. For cloud models it normally includes the way there and back over the network.</dd>
           </dl>
           <h4>How much 50 shots can tell</h4>
-          <p>One shot is 2 points. A gap of a few points between two models means little. By chance alone, a model that hits 50% here could really be anywhere from about 37% to 63%. A big gap says something, a small one does not.</p>
+          <p>One shot is 2 points, or 2.5 in the moving test. A gap of a few points between two models means little. By chance alone, a model that hits 50% here could really be anywhere from about 37% to 63%. A big gap says something, a small one does not.</p>
         </section>
 
         <section id="limits">
           <h3>What this can't tell you</h3>
           <ul class="points">
-            <li><b>The sample is small.</b> All models get the same 50 shots, made from one seed. Another seed would give other shots and somewhat other scores.</li>
+            <li><b>The sample is small.</b> In each test all models get the same shots, made from one seed. Another seed would give other shots and somewhat other scores.</li>
             <li><b>The network counts.</b> In the moving test, a slow connection can make a good answer late. A cloud model's time is not the speed of the model alone. If a service reports its own time, that time is used instead, so times are not always measured the same way.</li>
             <li><b>The wording matters.</b> In one round, a model often picked a turn of 1.0 degree and no change in height. It looks as if it copied "1.00 second" from the question. The question now says "one second".</li>
             <li><b>The angles are coarse.</b> The first turn is in whole degrees. Even the finest step of the correction is 0.2 degrees. In the grid, one cell in the middle of the first picture is a bit more than 1 degree wide.</li>
             <li><b>Some answers fail.</b> If there is no usable answer, the model is asked again, up to three times in all. After that the shot is a miss. If more than 1 in 10 shots fail this way, the round gets no score.</li>
             <li><b>Some picture rounds were withdrawn.</b> In an earlier version the second look was not zoomed in, but the marks on the picture said that it was. Those rounds are not on this site.</li>
+            <li><b>The moving scores changed once.</b> Until 26 December 2026 that test had a fifth movement, for the sniper. The sniper test took its place. Those 10 shots were taken out of all saved rounds, and the scores were worked out again from the other 40.</li>
             <li><b>The Easy tab is an older test.</b> It has 48 shots, one turn for each shot, and partly other movements. The game runs on for as long as the answer takes, and with text the model is told how fast the targets move. Don't compare its scores with the other tabs.</li>
           </ul>
         </section>

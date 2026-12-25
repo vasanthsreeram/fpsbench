@@ -152,6 +152,7 @@ priv fn site_answer(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.F
     if q.path == "/api/board" { return site_send(fd, "200 OK", json, "no-store", board())? }
     if one_of(q.path, "/api/still/") is .Some(run) && aim_bytes("still", run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
     if one_of(q.path, "/api/aim/") is .Some(run) && aim_bytes("aim", run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
+    if one_of(q.path, "/api/sniper/") is .Some(run) && sniper_bytes(run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
     if one_of(q.path, "/api/range/") is .Some(run) && range_bytes(run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
     if file_for(q.path) is .Some(file) && kind_of(file) is .Some(kind) { return send_whole(fd, q, file, kind)? }
     site_send(fd, "404 Not Found", "text/plain", "no-store", "Not found")?
@@ -260,20 +261,21 @@ priv fn find_replays() -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// The results of every run in a folder, with its name and note.
-priv fn results_in(dir: str) -> str needs { std.sys.Fs } {
+priv fn results_in(dir: str) -> str needs { std.sys.Fs, Libm } {
     let rows: Vec<str> = []
     for run in folders(dir) {
         let .Some(v) = load_json("$dir/$run/result.json") else { continue }
         let note = (std.sys.Fs.read_text("$dir/$run/note.txt") ?? "").trim()
-        rows.push("{\"run\":${quoted(run)},\"note\":${quoted(note)},\"result\":${std.json.Value.encode(v)}}")
+        let result = if dir == "runs/aim" { aim_result(v, load_lines("$dir/$run/clicks.jsonl")) } else { std.json.Value.encode(v) }
+        rows.push("{\"run\":${quoted(run)},\"note\":${quoted(note)},\"result\":$result}")
     }
     "[${std.text.join(rows, ",")}]"
 }
 
 /// All that the page needs to know before somebody picks a run to watch.
-priv fn board() -> str needs { std.sys.Fs } {
-    let replays: Vec<str> = [quoted(r) for r in find_replays() if !r.starts_with("range") && !r.starts_with("aim") && !r.starts_with("still")]
-    "{\"aim\":${results_in("runs/aim")},\"still\":${results_in("runs/still")},\"range\":${results_in("runs/range")},\"live\":${results_in("runs/live")},\"replays\":[${std.text.join(replays, ",")}]}"
+priv fn board() -> str needs { std.sys.Fs, Libm } {
+    let replays: Vec<str> = [quoted(r) for r in find_replays() if !r.starts_with("range") && !r.starts_with("aim") && !r.starts_with("still") && !r.starts_with("sniper")]
+    "{\"aim\":${results_in("runs/aim")},\"still\":${results_in("runs/still")},\"sniper\":${results_in("runs/sniper")},\"sniper_robots\":${sniper_robots()},\"range\":${results_in("runs/range")},\"live\":${results_in("runs/live")},\"replays\":[${std.text.join(replays, ",")}]}"
 }
 
 /// A range run for the viewer. It is played again from the saved clicks, so no replay has to be stored.
@@ -289,8 +291,8 @@ priv fn range_bytes(run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Lib
 /// The same for the second version of the range.
 priv fn aim_bytes(dir: str, run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Libm } {
     for i in 0..3u64 { 
-        if run == "robot-$i" { return .Some(aim_robot_again(i, 1, 50, dir == "still", 1000.0)) }
-        if run == "robot-$i-half" && dir == "aim" { return .Some(aim_robot_again(i, 1, 50, false, 500.0)) }
+        if run == "robot-$i" { return .Some(aim_robot_again(i, 1, if dir == "still" { 50 } else { 40 }, dir == "still", 1000.0)) }
+        if run == "robot-$i-half" && dir == "aim" { return .Some(aim_robot_again(i, 1, 40, false, 500.0)) }
     }
     let .Some(v) = load_json("runs/$dir/$run/result.json") else { return .None }
     let .Some(all) = v.get_view("players") else { return .None }
@@ -299,5 +301,5 @@ priv fn aim_bytes(dir: str, run: str) -> Option<std.bytes.Bytes> needs { std.sys
     let input = text_at(p, "input") ?? "text"
     // Only the first wording of version 3 was saved without the field `still` (see docs/range.md and `Round`).
     let round = Round { still: dir == "still", react_ms: whole_at(v, "react_ms") ?? 1000, input: input.split(",")[0].clone(), coords: input.contains("coordinates"), old: v.get_view("still").is_none() }
-    .Some(aim_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 50, round, load_lines("runs/$dir/$run/clicks.jsonl")))
+    .Some(aim_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, aim_shots(v), round, load_lines("runs/$dir/$run/clicks.jsonl")))
 }

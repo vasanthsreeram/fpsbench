@@ -1,0 +1,626 @@
+namespace fpsbench
+
+// The sniper test (`fpsbench sniper`). One person runs straight across, seen through a scope from the start. One look,
+// one answer, one shot. The shot goes off a fixed time after the look and the bullet needs time to arrive, so the
+// player has to work out where the person will be. It replaces the sniper drill of `fpsbench aim`.
+
+/// Where the player stands. The range is 72 m wide, so no wall is ever in front of the person.
+const SPOT: Vec3 = Vec3 { x: 36.0, y: 0.0, z: 4.0 }
+/// How far away the person runs, and how high: on the edge of a step, with the front of the next one or the last wall behind.
+const FARS: [(f32, f32); 3] = [(80.0, 1.5), (100.0, 6.0), (120.0, 11.5)]
+/// Meters a second.
+const BULLET: f32 = 120.0
+const SLOWEST: f32 = 2.0
+const FASTEST: f32 = 5.0
+/// How many times closer the scope shows everything.
+const SCOPE: f32 = 8.0
+/// From the first picture until the bullet lands, the person stays this close to the crosshair: degrees to the side,
+/// and degrees up or down. A picture reaches 7.9 to the side and 4.5 up and down.
+const SCOPE_WIDE: f32 = 7.0
+const SCOPE_HIGH: f32 = 2.4
+/// How long ago the pictures are from. The text goes back as far, in smaller steps (`PAST`).
+const SNIPER_SEEN: [f32; 3] = [1.0, 0.5, 0.0]
+/// The angles a model can pick go this far, in fifths of a degree: 7.2 to each side, 2.6 down or up.
+const SNIPER_TURN: i32 = 36
+const SNIPER_HEIGHT: i32 = 13
+/// A paid request has to stay below 131,071 bytes, and tools/budget_relay.py takes 131,000. This leaves 600 for the wrapping
+/// of the pictures.
+const SNIPER_BYTES: u64 = 130400
+/// The size of a picture, and of a cell of its grid.
+const WIDE_PX: f32 = 768.0
+const HIGH_PX: f32 = 432.0
+const CELL_PX: f32 = 8.0
+
+/// One person on a straight line. `x` is how far to the right of the player the person is at the look, and `side` is 1 for
+/// running to the right and -1 for the left. `yaw` and `pitch` are where the scope points, in degrees.
+@derive(Copy)
+pub struct Sprint { far: u64, speed: f32, side: f32, x: f32, yaw: f32 = 0.0, pitch: f32 = 0.0 }
+
+/// An answer, by the names of its two choices.
+pub struct Pick { turn: str = "", height: str = "", ms: f64 = 0.0, error: str = "", text: str = "" }
+
+/// How a shot went. `ahead` is along the way the person runs: more than 0 is ahead of the person, less is behind.
+pub struct Impact { hit: bool = false, head: bool = false, late: bool = false, fired: bool = false, flight: f32 = 0.0, dist: f32 = 0.0, off: f32 = 0.0, ahead_deg: f32 = 0.0, ahead_m: f32 = 0.0, up_deg: f32 = 0.0, up_m: f32 = 0.0, lead: f32 = 0.0 }
+
+priv fn sniper_eye() -> Vec3 { SPOT.add(vec3(0.0, 1.6, 0.0)) }
+
+/// Where the person is, `t` seconds after the look.
+pub fn Sprint.at(s: Sprint, t: f32) -> Vec3 {
+    let (far, high) = FARS[s.far]
+    vec3(SPOT.x + s.x + s.side * s.speed * t, high, SPOT.z + far)
+}
+
+/// The direction to a point, in degrees.
+priv fn sniper_angles(p: Vec3) -> (f32, f32) needs { Libm } {
+    let to = p.sub(sniper_eye())
+    (to_degrees(Libm.atan2(to.x, to.z)), to_degrees(Libm.atan2(to.y, (to.x * to.x + to.z * to.z).sqrt())))
+}
+
+/// How long the bullet flies to the chest of the person when it leaves `react` seconds after the look.
+pub fn Sprint.flight(s: Sprint, react: f32) -> f32 {
+    let out = FARS[s.far].0 / BULLET
+    for _ in 0..6u64 { out = chest_of(s.at(react + out)).dist(sniper_eye()) / BULLET }
+    out
+}
+
+/// The direction that hits the chest.
+pub fn Sprint.needed(s: Sprint, react: f32) -> (f32, f32) needs { Libm } { sniper_angles(chest_of(s.at(react + s.flight(react)))) }
+
+/// Where a point is on the picture, in pixels from the left and from the top.
+pub fn Sprint.pixel(s: Sprint, p: Vec3) -> (f32, f32) needs { Libm } {
+    let wide = sin_cos(to_radians(48.0))
+    let focal = WIDE_PX / 2.0 / (wide.sin / wide.cos) * SCOPE
+    let ahead = forward_from_angles(to_radians(s.yaw), to_radians(s.pitch))
+    let right = vec3(0.0, 1.0, 0.0).cross(ahead).normalized()
+    let up = ahead.cross(right).normalized()
+    let to = p.sub(sniper_eye())
+    let deep = to.dot(ahead)
+    (WIDE_PX / 2.0 + to.dot(right) / deep * focal, HIGH_PX / 2.0 - to.dot(up) / deep * focal)
+}
+
+/// The same shots for every player with this seed: a third at each distance, half to each side, and all speeds equally often.
+priv fn make_sprints(seed: u64, count: u64, react: f32) -> Vec<Sprint> needs { Libm } {
+    let out: Vec<Sprint> = []
+    for far in 0..3u64 {
+        let rng = Rng.new(seed_for(seed + 3000, far))
+        let n: u64 = 0
+        for i in 0..count { if i * 3 / count == far { n += 1 } }
+        let here: Vec<Sprint> = []
+        for j in 0..n {
+            let same = (n + 1 - j % 2) / 2
+            let speed = SLOWEST + (FASTEST - SLOWEST) * ((j / 2).to_f32() + rng.unit()) / same.to_f32()
+            here.push(Sprint { far, speed, side: if (j + far) % 2 == 0 { -1.0 } else { 1.0 }, x: 0.0 })
+        }
+        for k in 1..n { here.swap(k, rng.below(k + 1)) }
+        for s in here {
+            // The middle of the way is about straight ahead of the player, so all angles stay small.
+            let p = s
+            let lands = react + FARS[far].0 / BULLET
+            p.x = rng.range(-1.5, 1.5) - p.side * p.speed * (lands - SNIPER_SEEN[0]) / 2.0
+            let (a, b) = p.needed(react)
+            let way = (a - sniper_angles(chest_of(p.at(-SNIPER_SEEN[0]))).0).abs()
+            // The scope points anywhere that keeps the whole way in the picture.
+            p.yaw = a - if p.side > 0.0 { rng.range(way - SCOPE_WIDE, SCOPE_WIDE) } else { rng.range(-SCOPE_WIDE, SCOPE_WIDE - way) }
+            p.pitch = b - rng.range(-SCOPE_HIGH, SCOPE_HIGH)
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// A step or a wall across the range, wider than anybody can see. It is built in layers, because the website paints bands on
+/// anything taller than 2 m, and those would be right behind the person.
+priv fn add_level(mut b: Vec<WorldBox>, z0: f32, z1: f32, high: f32) {
+    let n = (high / 2.0).ceil().to_u64()
+    for k in 0..n { b.push(WorldBox { min: vec3(-30.0, high / n.to_f32() * k.to_f32(), z0), max: vec3(102.0, high / n.to_f32() * (k + 1).to_f32(), z1), color: [246, 236, 214], material: .Wall, solid: true }) }
+}
+
+priv fn sniper_map() -> HavenMap {
+    let concrete: [u8; 3] = [196, 186, 168]
+    let b: Vec<WorldBox> = []
+    add_wall(mut b, 0.0, 0.0, 0.6, 70.0, 8.0, concrete)
+    add_wall(mut b, 71.4, 0.0, 72.0, 70.0, 8.0, concrete)
+    add_wall(mut b, 0.6, 0.0, 71.4, 0.6, 8.0, concrete)
+    for k in 0..3u64 {
+        // The edge is close in front of the feet: a dark front with a light on top, which hides nothing.
+        let z0 = SPOT.z + FARS[k].0 - 0.45
+        add_level(mut b, z0, if k < 2 { SPOT.z + FARS[k + 1].0 - 0.45 } else { 128.0 }, FARS[k].1)
+        add_trim(mut b, -30.0, FARS[k].1 - 0.55, z0 - 0.04, 102.0, FARS[k].1 - 0.02, z0, [72, 168, 255])
+    }
+    add_level(mut b, 128.0, 130.0, 24.0)
+    HavenMap { name: "LONG RANGE", width: 72.0, depth: 130.0, boxes: b, spawns: [], waypoints: [] }
+}
+
+priv fn sniper_sim() -> Simulation {
+    let sim = Simulation.new(2, 1000000.0, RANGE_RATE, 1)
+    sim.map = sniper_map()
+    sim.force_weapon(.Operator)
+    sim.agents[0].pos = SPOT
+    sim.agents[1].look.primary = TARGETS[0].color
+    for a in mut sim.agents { a.spawn_shield = 0.0 }
+    sim
+}
+
+priv fn put_person(mut sim: Simulation, s: Sprint, t: f32) {
+    sim.agents[1].pos = s.at(t)
+    sim.agents[1].vel = vec3(s.side * s.speed, 0.0, 0.0)
+    sim.agents[1].yaw = s.side * PI / 2.0
+    sim.agents[1].grounded = true
+}
+
+// The answers
+
+priv fn sniper_turn(n: i32) -> str { fix_name(n.to_f32() / 5.0, "left", "right", "straight") }
+priv fn sniper_height(n: i32) -> str { fix_name(n.to_f32() / 5.0, "down", "up", "level") }
+
+/// The answer that comes closest to a turn and a height, in degrees from the crosshair.
+priv fn pick_angles(turn: f32, height: f32) -> Pick {
+    Pick { turn: sniper_turn(whole_degree(turn * 5.0, -SNIPER_TURN, SNIPER_TURN).to_i32()), height: sniper_height(whole_degree(height * 5.0, -SNIPER_HEIGHT, SNIPER_HEIGHT).to_i32()) }
+}
+
+/// The answer that names the cell with this pixel in it.
+priv fn pick_cell(x: f32, y: f32) -> Pick {
+    Pick { turn: "column_${(x / CELL_PX).floor().clamp(0.0, COLUMNS.to_f32() - 1.0).to_i32()}", height: "row_${(y / CELL_PX).floor().clamp(0.0, ROWS.to_f32() - 1.0).to_i32()}" }
+}
+
+/// The answer that hits best.
+priv fn pick_needed(s: Sprint, react: f32, coords: bool) -> Pick needs { Libm } {
+    if coords {
+        let (x, y) = s.pixel(chest_of(s.at(react + s.flight(react))))
+        return pick_cell(x, y)
+    }
+    let (a, b) = s.needed(react)
+    pick_angles(a - s.yaw, b - s.pitch)
+}
+
+/// Where an answer aims, in degrees, or none when it isn't on the list.
+pub fn Pick.aim(p: Pick, s: Sprint, coords: bool) -> Option<(f32, f32)> needs { Libm } {
+    let turn: Option<f32> = .None
+    let height: Option<f32> = .None
+    if coords {
+        for n in 0..COLUMNS { if "column_$n" == p.turn { turn = .Some((n.to_f32() + 0.5) / COLUMNS.to_f32() * 2.0 - 1.0) } }
+        for n in 0..ROWS { if "row_$n" == p.height { height = .Some(1.0 - (n.to_f32() + 0.5) / ROWS.to_f32() * 2.0) } }
+    } else {
+        for n in -SNIPER_TURN..SNIPER_TURN + 1 { if sniper_turn(n) == p.turn { turn = .Some(n.to_f32() / 5.0) } }
+        for n in -SNIPER_HEIGHT..SNIPER_HEIGHT + 1 { if sniper_height(n) == p.height { height = .Some(n.to_f32() / 5.0) } }
+    }
+    let .Some(x) = turn else { return .None }
+    let .Some(y) = height else { return .None }
+    let (a, b) = if coords { place_to_turn(s.yaw, s.pitch, SCOPE, x, y) } else { (x, y) }
+    .Some((s.yaw + a, s.pitch + b))
+}
+
+/// What a bullet does that leaves `react` seconds after the look. It is held against the person when it gets as far as the lane.
+priv fn sniper_shot(mut sim: Simulation, s: Sprint, react: f32, yaw: f32, pitch: f32) -> Impact needs { Libm } {
+    let eye = sniper_eye()
+    let dir = forward_from_angles(to_radians(yaw), to_radians(pitch))
+    let dist = FARS[s.far].0 / dir.z
+    let r = Impact { fired: true, dist, flight: dist / BULLET }
+    put_person(mut sim, s, react + r.flight)
+    sim.agents[1].alive = true
+    let place = eye.add(dir.scale(dist))
+    let chest = chest_of(sim.agents[1].pos)
+    r.ahead_m = (place.x - chest.x) * s.side
+    r.up_m = place.y - chest.y
+    let (a, b) = s.needed(react)
+    r.ahead_deg = (yaw - a) * s.side
+    r.up_deg = pitch - b
+    r.off = (r.ahead_deg * r.ahead_deg + r.up_deg * r.up_deg).sqrt()
+    let now = sniper_angles(chest_of(s.at(0.0))).0
+    r.lead = (yaw - now) / (a - now)
+    if sim.first_hit(0, eye, dir, sim.map.raycast(eye, dir, 150.0) ?? 150.0) is .Some(h) {
+        r.hit = true
+        r.head = h.headshot
+        r.dist = h.dist
+    }
+    r
+}
+
+priv fn json_pick(p: Pick) -> str { "{\"turn\":${quoted(p.turn)},\"height\":${quoted(p.height)}}" }
+
+priv fn sniper_replay(player: str, seed: u64) -> Replay { Replay.new(sniper_sim(), [player.clone(), "target"], RANGE_RATE / 2, seed, true) }
+
+/// How the test is asked: what the model gets, how it answers, and when the shot goes off.
+@derive(Copy)
+pub struct Terms { numbers: bool, coords: bool, react_ms: u64 }
+
+/// The three tests. Their scores say different things, so they never share a table.
+pub fn Terms.method(t: Terms) -> str { if t.coords { "coordinates" } else if t.numbers { "angles from numbers" } else { "angles from pictures" } }
+
+pub fn Terms.react(t: Terms) -> f32 { t.react_ms.to_f32() / 1000.0 }
+
+/// How the shot of one answer went, and where it was aimed.
+priv fn land_sprint(mut probe: Simulation, s: Sprint, p: Pick, terms: Terms) -> (Impact, f32, f32) needs { Libm } {
+    let late = p.error.is_empty() && p.ms > terms.react_ms.to_f64()
+    if p.error.is_empty() && !late && p.aim(s, terms.coords) is .Some(to) { return (sniper_shot(mut probe, s, terms.react(), to.0, to.1), to.0, to.1) }
+    (Impact { flight: s.flight(terms.react()), late }, s.yaw, s.pitch)
+}
+
+priv fn land_sprints(sprints: Vec<Sprint>, picks: Vec<Pick>, terms: Terms) -> Vec<Impact> needs { Libm } {
+    let probe = sniper_sim()
+    [land_sprint(mut probe, sprints[i], picks[i], terms).0.clone() for i in 0..sprints.len()]
+}
+
+/// Plays the shots with these answers, and records it all for the viewer. `robot` is the number of a player without a model.
+priv fn play_sprints(sprints: Vec<Sprint>, picks: Vec<Pick>, terms: Terms, mut replay: Replay, robot: Option<u64> = .None) -> (Vec<Impact>, Simulation) needs { Libm } {
+    let sim = sniper_sim()
+    let probe = sniper_sim()
+    let react = terms.react()
+    let out: Vec<Impact> = []
+    let log: Vec<str> = []
+    let fallen: Vec<KillEvent> = []
+    for n in 0..sprints.len() {
+        let s = sprints[n]
+        let p: view Pick = picks[n]
+        let (r, yaw, pitch) = land_sprint(mut probe, s, p, terms)
+        let fired = AIM_LOOK + ticks_of(terms.react_ms.to_f64())
+        let lands = fired + ticks_of(r.flight.to_f64() * 1000.0)
+        sim.agents[1].alive = true
+        sim.agents[1].hp = 1.0
+        sim.agents[1].armor = 0.0
+        sim.agents[1].respawn_timer = 1000000.0
+        sim.agents[0].weapon = WeaponState.new(.Operator)
+        let start = sim.time
+        for t in 1..lands + AFTER + DOWN + 1 {
+            let kills = sim.step([])
+            // A person who was hit stays where that happened.
+            if sim.agents[1].alive { put_person(mut sim, s, at_tick(t) - at_tick(AIM_LOOK)) }
+            // The hand moves in the last tenth of a second before the shot.
+            let moved = if t >= fired { 1.0 } else if t + 6 > fired { (t + 6 - fired).to_f32() / 6.0 } else { 0.0 }
+            sim.agents[0].pos = SPOT
+            sim.agents[0].yaw = to_radians(s.yaw + (yaw - s.yaw) * moved)
+            sim.agents[0].pitch = to_radians(s.pitch + (pitch - s.pitch) * moved)
+            if t == fired && r.fired {
+                let eye = sniper_eye()
+                let dir = forward_from_angles(to_radians(yaw), to_radians(pitch))
+                let end = if r.hit { r.dist } else { sim.map.raycast(eye, dir, 150.0) ?? 150.0 }
+                sim.agents[0].muzzle_flash = 0.06
+                sim.agents[0].weapon.recoil_kick = 1.0
+                sim.agents[0].stats.shots_fired += 1
+                sim.tracers.push(Tracer { start: eye.add(dir.scale(0.65)).sub(vec3(0.0, 0.08, 0.0)), end: eye.add(dir.scale(end)), color: [255, 224, 72], ttl: 0.12 })
+            }
+            if t == lands && r.hit {
+                if sim.damage(0, Hit { victim: 1, dist: r.dist, headshot: r.head }, .Operator) is .Some(k) { fallen.push(k) }
+                sim.agents[1].respawn_timer = 1000000.0
+            }
+            if t > lands + AFTER { sim.agents[1].alive = false }
+            for k in kills { fallen.push(k) }
+            if sim.tick % 2 == 0 {
+                let last: Vec<Decision> = []
+                for a in sim.agents {
+                    let intent: Intent = if !a.alive { .Dead } else if a.id > 0 { .Rotate } else if t < fired { .Track } else { .Engage }
+                    last.push(Decision { tick: sim.tick, time: sim.time, agent: a.id, intent, target: if a.id == 0 { .Some(1) } else { .None }, latency_us: if a.id == 0 { (p.ms * 1000.0).to_u64() } else { 0 }, hp: a.hp, armor: a.armor, kills: a.stats.kills, deaths: a.stats.deaths, weapon: a.weapon.kind, ammo: a.weapon.ammo })
+                }
+                replay.record(sim, last, fallen)
+                fallen.clear()
+            }
+        }
+        let look = start + at_tick(AIM_LOOK)
+        let off = if r.fired { "\"error_deg\":${num(round_to(r.off, 100.0))},\"ahead_deg\":${num(round_to(r.ahead_deg, 100.0))},\"ahead_m\":${num(round_to(r.ahead_m, 100.0))},\"up_deg\":${num(round_to(r.up_deg, 100.0))},\"up_m\":${num(round_to(r.up_m, 100.0))},\"lead\":${num(round_to(r.lead, 100.0))}" } else { "\"error_deg\":null,\"ahead_deg\":null,\"ahead_m\":null,\"up_deg\":null,\"up_m\":null,\"lead\":null" }
+        log.push("{\"index\":$n,\"drill\":\"${sprint_name(s.far)}\",\"distance\":${num(FARS[s.far].0)},\"speed\":${num(round_to(s.speed, 100.0))},\"runs\":\"${if s.side < 0.0 { "left" } else { "right" }}\",\"scope\":{\"yaw\":${num(round_to(s.yaw, 1000.0))},\"pitch\":${num(round_to(s.pitch, 1000.0))},\"zoom\":${num(SCOPE)}},\"start\":${num(round_to(start, 1000.0))},\"look\":${num(round_to(look, 1000.0))},\"shot\":${num(round_to(look + react, 1000.0))},\"lands\":${num(round_to(look + react + r.flight, 1000.0))},\"target_id\":1,\"hit\":${r.hit},\"hit_id\":${if r.hit { "1" } else { "null" }},\"late\":${r.late},\"error\":${quoted(p.error)},$off,\"latency_ms\":${num64(p.ms.round())},\"flight\":${num(round_to(r.flight, 1000.0))},\"looks\":[${sprint_look(s, p, terms, robot)}]}")
+        out.push(r)
+    }
+    replay.extra = ",\"mode\":\"sniper\",\"method\":\"${terms.method()}\",\"bullet\":${num(BULLET)},\"calls\":[${std.text.join(log, ",")}],\"asked\":${sniper_asked(terms, robot)}"
+    (out, move sim)
+}
+
+priv fn exact_pair(a: f32, b: f32) -> str { "[${num(round_to(a, 100.0))},${num(round_to(b, 100.0))}]" }
+
+/// What the player was sent, what it picked and what was right, in the same form as the looks of `fpsbench aim` (`look_json`).
+priv fn sprint_look(s: Sprint, p: Pick, terms: Terms, robot: Option<u64>) -> str needs { Libm } {
+    let react = terms.react()
+    let (a, b) = s.needed(react)
+    let cell = if terms.coords {
+        let (x, y) = s.pixel(chest_of(s.at(react + s.flight(react))))
+        "[${(x / CELL_PX).floor().to_i32()},${(y / CELL_PX).floor().to_i32()}]"
+    } else { "null" }
+    let out = "{\"zoom\":${num(SCOPE)},\"need\":${exact_pair(a - s.yaw, b - s.pitch)},\"need_cell\":$cell"
+    if p.aim(s, terms.coords) is .Some(to) && p.error.is_empty() { out.push(",\"picked\":[${quoted(p.turn)},${quoted(p.height)}],\"move\":${exact_pair(to.0 - s.yaw, to.1 - s.pitch)}") } else { out.push(",\"picked\":null") }
+    if robot.is_some() { return "$out,\"acts_ms\":${terms.react_ms}}" }
+    let (ask_turn, ask_height) = sniper_questions(terms.coords)
+    out.push(",\"took_ms\":${num64(p.ms.round())},\"acts_ms\":${if p.ms > terms.react_ms.to_f64() { "null" } else { "${terms.react_ms}" }},\"text\":${quoted(if p.text.is_empty() { sniper_text(s, terms) } else { p.text.clone() })},\"asks\":[${quoted(ask_turn)},${quoted(ask_height)}]")
+    if terms.numbers {
+        let seen: Vec<str> = []
+        for ago in PAST {
+            let (x, y) = told_angles(s, ago)
+            seen.push(exact_pair(x, y))
+        }
+        out.push(",\"targets\":[{\"far\":${num(FARS[s.far].0)},\"seen\":[${std.text.join(seen, ",")}],\"ends\":null}]")
+    } else { out.push(",\"view\":[${num(s.yaw)},${num(s.pitch)}],\"spots\":[${std.text.join(sniper_spots(s), ",")}]") }
+    "$out}"
+}
+
+/// What is the same for every shot of a round.
+priv fn sniper_asked(terms: Terms, robot: Option<u64>) -> str {
+    if robot is .Some(which) { return "{\"kind\":\"sniper\",\"robot\":$which,\"answer\":\"${if terms.coords { "coordinates" } else { "angles" }}\",\"react_ms\":${terms.react_ms},\"still\":false}" }
+    let (turns, heights) = sniper_lists(terms.coords)
+    let ago: Vec<str> = if terms.numbers { [] } else { [num(x) for x in SNIPER_SEEN] }
+    "{\"kind\":\"sniper\",\"numbers\":${terms.numbers},\"pictures\":[${std.text.join(ago, ",")}],\"answer\":\"${if terms.coords { "coordinates" } else { "angles" }}\",\"react_ms\":${terms.react_ms},\"still\":false,\"lists\":[[$turns,$heights]]}"
+}
+
+priv fn sprint_name(far: u64) -> str { "${fixed(FARS[far].0, 0)} m" }
+
+// What the model is asked
+
+/// Degrees to the right and up of the crosshair, `ago` seconds before the look, as exact as the model gets them.
+priv fn told_angles(s: Sprint, ago: f32) -> (f32, f32) needs { Libm } {
+    let (a, b) = sniper_angles(chest_of(s.at(-ago)))
+    (round_to(a - s.yaw, 100.0), round_to(b - s.pitch, 100.0))
+}
+
+priv fn sniper_text(s: Sprint, terms: Terms) -> str needs { Libm } {
+    let soon = if terms.react_ms == 1000 { "one second" } else if terms.react_ms == 500 { "half a second" } else { "${terms.react_ms} milliseconds" }
+    let out = "I'm playing a video game, on its sniper training course. I look through a scope that shows everything ${fixed(SCOPE, 0)} times closer. One person runs straight across, always in the same direction and at the same speed, and never stops or turns around. I have one shot and must hit this person. The person is ${fixed(FARS[s.far].0, 0)} m away. Whatever I decide now, my shot goes off exactly $soon from now, never earlier and never later. Then the bullet flies straight at ${fixed(BULLET, 0)} m a second, so it needs more time to arrive: the distance divided by ${fixed(BULLET, 0)}, in seconds. The person keeps running all this time, so I must aim where the person will be when the bullet arrives, not where the person is now."
+    if terms.numbers {
+        let spots: Vec<str> = []
+        for ago in PAST {
+            let (a, b) = told_angles(s, ago)
+            spots.push("${if ago == 0.0 { "now" } else { "${fixed(ago, 2)} s ago" }} ${fixed(a.abs(), 2)} ${if a < 0.0 { "left" } else { "right" }}, ${fixed(b.abs(), 2)} ${if b < 0.0 { "down" } else { "up" }}")
+        }
+        out.push(" The person's angles in degrees, all measured from my crosshair as it is now: ${std.text.join(spots, "; ")}.")
+    } else {
+        out.push(" The three pictures show what I see through the scope, in order of time: the first is from one second ago, the second from half a second ago, and the third from now. The time is written on each picture. The scope did not move, so I can compare where the person is in each to see how fast the person runs.")
+        out.push(if terms.coords { " The picture has $COLUMNS columns, from 0 at the left edge to ${COLUMNS - 1} at the right edge, and $ROWS rows, from 0 at the top to ${ROWS - 1} at the bottom. The numbers are written along the edges. My crosshair is in the middle, at column ${COLUMNS / 2} and row ${ROWS / 2}. I shoot at the place that I name." } else { " My crosshair is in the middle. The numbers along the edges count the degrees from my crosshair: to the left and to the right along the top and the bottom, and up and down along the sides." })
+    }
+    out
+}
+
+priv fn sniper_questions(coords: bool) -> (str, str) {
+    if coords { ("In which column of the picture will the middle of the person be when the bullet arrives?", "In which row of the picture will the middle of the person be when the bullet arrives?") } else { ("How far must I turn from where I aim now so that the bullet hits the person when it arrives?", "How far up or down must I aim from where I aim now so that the bullet hits the person when it arrives?") }
+}
+
+/// All the answers a model can pick from.
+priv fn sniper_lists(coords: bool) -> (str, str) {
+    let turns: Vec<str> = []
+    let heights: Vec<str> = []
+    if coords {
+        for n in 0..COLUMNS { turns.push("\"column_$n\":\"Column $n.\"") }
+        for n in 0..ROWS { heights.push("\"row_$n\":\"Row $n.\"") }
+    } else {
+        for n in -SNIPER_TURN..SNIPER_TURN + 1 { turns.push("\"${sniper_turn(n)}\":\"${if n == 0 { "Don't turn." } else { "Turn ${fixed(n.abs().to_f32() / 5.0, 1)} degrees ${if n < 0 { "left" } else { "right" }}." }}\"") }
+        for n in -SNIPER_HEIGHT..SNIPER_HEIGHT + 1 { heights.push("\"${sniper_height(n)}\":\"${if n == 0 { "Keep the height." } else { "Aim ${fixed(n.abs().to_f32() / 5.0, 1)} degrees ${if n < 0 { "lower" } else { "higher" }}." }}\"") }
+    }
+    ("{${std.text.join(turns, ",")}}", "{${std.text.join(heights, ",")}}")
+}
+
+priv fn sniper_body(model: str, text: str, coords: bool, pictures: Vec<str>) -> str {
+    let (turns, heights) = sniper_lists(coords)
+    let (ask_turn, ask_height) = sniper_questions(coords)
+    let images = if pictures.is_empty() { "" } else { ",\"images\":[${std.text.join([quoted(x) for x in pictures], ",")}]" }
+    "{\"model\":${quoted(model)},\"state\":${quoted(text)}$images,\"questions\":{\"turn\":{\"type\":\"choice\",\"instructions\":\"$ask_turn\",\"criteria\":$turns},\"height\":{\"type\":\"choice\",\"instructions\":\"$ask_height\",\"criteria\":$heights}}}"
+}
+
+/// Where the person is on each picture, as `picture_spots` has it.
+priv fn sniper_spots(s: Sprint) -> Vec<str> {
+    let frames: Vec<str> = []
+    for ago in SNIPER_SEEN {
+        let at = s.at(-ago)
+        let next = s.at(0.033 - ago)
+        frames.push("[[${num(at.x)},${num(at.y)},${num(at.z)},${num(s.side * PI / 2.0)},${num(next.x)},${num(next.y)},${num(next.z)}]]")
+    }
+    frames
+}
+
+/// What frontend/scripts/view_server.mjs needs to draw the look.
+priv fn sniper_view(s: Sprint, coords: bool, fit: u64) -> str {
+    "{\"range\":\"sniper\",\"yaw\":${num(s.yaw)},\"pitch\":${num(s.pitch)},\"zoom\":${num(SCOPE)},\"grid\":$coords,\"ago\":[${std.text.join([num(x) for x in SNIPER_SEEN], ",")}],\"fit\":$fit,\"frames\":[${std.text.join(sniper_spots(s), ",")}]}"
+}
+
+priv fn sniper_pictures(cfg: Config, s: Sprint, fit: u64) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock } {
+    let q = Ask { agent: 0, endpoint: cfg.pictures.clone(), kh_item: .None, purpose: "pictures", timeout_secs: 180, body: sniper_view(s, cfg.coords, fit) }
+    let raw = match q.send().reply { .Ok(x) => x.clone(), .Err(e) => return .Err("no picture: $e") }
+    let v = std.json.Value.parse(raw) catch { _ => return .Err("no picture: ${cut(raw, 100)}") }
+    let .Some(all) = v.get_view("images") else { return .Err("no picture: ${cut(raw, 100)}") }
+    let out: Vec<str> = []
+    for i in 0..all.len() { if all.at_view(i) is .Some(x) && x.as_str() is .Some(b) { out.push("data:image/jpeg;base64,$b") } }
+    if out.len() == SNIPER_SEEN.len() { .Ok(out) } else { .Err("no picture: ${out.len()} came") }
+}
+
+priv fn read_pick(a: Answer, s: Sprint, coords: bool) -> Pick needs { Libm } {
+    let raw = match a.reply { .Ok(raw) => raw.clone(), .Err(e) => return Pick { error: cut(e, 200) } }
+    let v = try { std.json.Value.parse(raw)? } catch { _ => return Pick { error: "not JSON: ${cut(raw, 120)}" } }
+    let inner = unwrap_body(v)
+    let refused = answer_named(inner, "turn") is .Some(t) && text_at(t, "type") == .Some("refusal")
+    let out = Pick { turn: picked(inner, "turn"), height: picked(inner, "height"), ms: service_ms(v) ?? a.latency_ms.to_f64() }
+    if out.aim(s, coords).is_none() { out.error = if refused { REFUSED.clone() } else { cut(raw, 200) } }
+    out
+}
+
+priv fn ask_sprint(cfg: Config, s: Sprint, terms: Terms) -> Pick needs { std.sys.Process, std.sys.Clock, Libm } {
+    let text = sniper_text(s, terms)
+    let pictures: Vec<str> = []
+    if !terms.numbers {
+        // The pictures get all the room that the rest of the request leaves.
+        let fit = SNIPER_BYTES - sniper_body(cfg.model, text, terms.coords, []).len()
+        match sniper_pictures(cfg, s, fit) { .Ok(x) => pictures = x.clone(), .Err(e) => return Pick { error: e.clone(), text } }
+    }
+    let q = Ask { agent: 0, endpoint: cfg.endpoint.clone(), kh_item: .None, purpose: "fpsbench sniper", timeout_secs: 900, body: sniper_body(cfg.model, text, terms.coords, pictures) }
+    let r = Pick {}
+    for _ in 0..3u64 {
+        std.sys.Clock.sleep(std.time.millis(cfg.pause_ms.to_i64()))
+        // Waiting for a free slot is not thinking, so it comes before the clock starts.
+        if !cfg.slots.is_empty() { let _ = Ask { agent: 0, endpoint: cfg.slots.clone(), kh_item: .None, purpose: "slot", timeout_secs: 900, body: "{}" }.send() }
+        r = read_pick(q.send(), s, terms.coords)
+        if r.error.is_empty() || r.error == REFUSED || r.error.contains("\"error\": \"stopped: ") || r.error.contains("\"error\": \"refused: ") { break }
+    }
+    r.text = text
+    r
+}
+
+// The players without a model
+
+@derive(Copy, Eq)
+priv enum Marksman { Knows, Works, Guesses, Forgets, Now, Middle }
+const MARKSMEN: [(str, Marksman); 6] = [("knows the path", .Knows), ("works out the speed", .Works), ("guesses the speed", .Guesses), ("leads for 1 second, forgets the bullet", .Forgets), ("aims where the person is", .Now), ("always aims at the middle", .Middle)]
+
+priv fn in_steps(x: f32, step: f32) -> f32 { (x / step).round() * step }
+
+/// The one that knows the path and the one that guesses the speed get true places. The others use only what a model gets: angles to 0.01 degrees, or places on the pictures in steps of `grain` pixels.
+priv fn marksman(s: Sprint, m: Marksman, terms: Terms, grain: f32 = 1.0) -> Pick needs { Libm } {
+    let react = terms.react()
+    if m == .Knows { return pick_needed(s, react, terms.coords) }
+    if m == .Middle { return if terms.coords { pick_cell(WIDE_PX / 2.0, HIGH_PX / 2.0) } else { pick_angles(0.0, 0.0) } }
+    if m == .Guesses {
+        // It sees all but the speed, takes the middle one, and does the rest right.
+        let p = s
+        p.speed = (SLOWEST + FASTEST) / 2.0
+        return pick_needed(p, react, terms.coords)
+    }
+    let wait = match m { .Works => react + FARS[s.far].0 / BULLET, .Forgets => react, _ => 0.0 }
+    if terms.numbers {
+        let (old, now) = (told_angles(s, PAST[0]), told_angles(s, 0.0))
+        return pick_angles(now.0 + (now.0 - old.0) / PAST[0] * wait, now.1 + (now.1 - old.1) / PAST[0] * wait)
+    }
+    let (old, now) = (s.pixel(chest_of(s.at(-SNIPER_SEEN[0]))), s.pixel(chest_of(s.at(0.0))))
+    let x = in_steps(now.0, grain) + (in_steps(now.0, grain) - in_steps(old.0, grain)) / SNIPER_SEEN[0] * wait
+    let y = in_steps(now.1, grain)
+    if terms.coords { return pick_cell(x, y) }
+    let (a, b) = place_to_turn(s.yaw, s.pitch, SCOPE, x / WIDE_PX * 2.0 - 1.0, 1.0 - y / HIGH_PX * 2.0)
+    pick_angles(a, b)
+}
+
+// Rounds
+
+/// A saved round played again from its answers, for the viewer.
+pub fn sniper_again(player: str, seed: u64, count: u64, react_ms: u64, input: str, coords: bool, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
+    let terms = Terms { numbers: input == "text", coords, react_ms }
+    let picks: Vec<Pick> = [Pick { error: "no answer" } for _ in 0..count]
+    for v in lines {
+        let id = whole_at(v, "id") ?? count
+        if id < count { picks[id] = Pick { turn: text_at(v, "turn") ?? "", height: text_at(v, "height") ?? "", ms: (number_at(v, "ms") ?? 0.0).to_f64(), error: text_at(v, "error") ?? "", text: text_at(v, "text") ?? "" } }
+    }
+    let replay = sniper_replay(player, seed)
+    let (_, end) = play_sprints(make_sprints(seed, count, terms.react()), picks, terms, mut replay)
+    replay.whole(end)
+}
+
+pub fn sniper_robot_again(which: u64, seed: u64, count: u64, react_ms: u64, input: str, coords: bool) -> std.bytes.Bytes needs { Libm } {
+    let terms = Terms { numbers: input == "text", coords, react_ms }
+    let (name, m) = MARKSMEN[which]
+    let sprints = make_sprints(seed, count, terms.react())
+    let replay = sniper_replay(name, seed)
+    let (_, end) = play_sprints(sprints, [marksman(s, m, terms) for s in sprints], terms, mut replay, .Some(which))
+    replay.whole(end)
+}
+
+/// The scores of the robots in each of the three tests, for the site: it shows them even before a model has a round. Each looks
+/// like the result of a round without a model.
+pub fn sniper_robots() -> str needs { Libm } {
+    let all: Vec<str> = []
+    for terms in [Terms { numbers: true, coords: false, react_ms: 1000 }, Terms { numbers: false, coords: false, react_ms: 1000 }, Terms { numbers: false, coords: true, react_ms: 1000 }] {
+        let sprints = make_sprints(1, 50, terms.react())
+        let rows: Vec<str> = []
+        for (name, m) in MARKSMEN {
+            let picks: Vec<Pick> = [marksman(s, m, terms) for s in sprints]
+            rows.push(sniper_row(name, "", sprints, picks, land_sprints(sprints, picks, terms)).1.clone())
+        }
+        all.push(sniper_result(terms, 1, 50, rows))
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn sniper_result(terms: Terms, seed: u64, calls: u64, rows: Vec<str>) -> str {
+    "{\"version\":2,\"method\":\"${terms.method()}\",\"react_ms\":${terms.react_ms},\"input\":\"${if terms.numbers { "text" } else { "picture" }}\",\"coords\":${terms.coords},\"seed\":$seed,\"calls\":$calls,\"players\":[\n${std.text.join(rows, ",\n")}\n]}"
+}
+
+/// A round of `runs/sniper` for the site. The robots are `robot-0` to `robot-5`, with `-angles`, `-coords` or `-text` behind
+/// it: angles from the pictures, places on the pictures, and angles from the numbers.
+pub fn sniper_bytes(run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Libm } {
+    for i in 0..MARKSMEN.len() {
+        if run == "robot-$i-angles" { return .Some(sniper_robot_again(i, 1, 50, 1000, "picture", false)) }
+        if run == "robot-$i-coords" { return .Some(sniper_robot_again(i, 1, 50, 1000, "picture", true)) }
+        if run == "robot-$i-text" { return .Some(sniper_robot_again(i, 1, 50, 1000, "text", false)) }
+    }
+    let .Some(v) = load_json("runs/sniper/$run/result.json") else { return .None }
+    let .Some(all) = v.get_view("players") else { return .None }
+    // Without a model there are only the robots.
+    if all.len() <= MARKSMEN.len() { return .None }
+    let .Some(p) = all.at_view(all.len() - 1) else { return .None }
+    let coords = if v.get_view("coords") is .Some(c) { c.as_bool() ?? false } else { false }
+    .Some(sniper_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 50, whole_at(v, "react_ms") ?? 1000, text_at(v, "input") ?? "text", coords, load_lines("runs/sniper/$run/clicks.jsonl")))
+}
+
+pub fn run_sniper(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let terms = Terms { numbers: cfg.input == "text", coords: cfg.coords, react_ms: cfg.react_ms }
+    let sprints = make_sprints(cfg.seed, cfg.calls, terms.react())
+    std.sys.Stdio.write_out("Sniper: ${sprints.len()} shots from seed ${cfg.seed}, each ${cfg.react_ms} ms after the look, ${terms.method()}\n\n${left("PLAYER", 40)}  HITS  ${std.text.join([right(sprint_name(k), 7) for k in 0..3u64], "")}   LEFT  RIGHT   OFF BY   AHEAD (deg)   AHEAD (m)   LEAD   MS TO THINK\n")?
+    let rows: Vec<str> = []
+    for (name, m) in MARKSMEN {
+        let picks: Vec<Pick> = [marksman(s, m, terms) for s in sprints]
+        let replay = sniper_replay(name, cfg.seed)
+        let (landed, _) = play_sprints(sprints, picks, terms, mut replay)
+        rows.push(report_sniper(name, "", sprints, picks, landed)?)
+    }
+    if cfg.model_given {
+        // The first answers only wake the model up.
+        let _ = ask_sprint(cfg, sprints[0], terms)
+        let _ = ask_sprint(cfg, sprints[0], terms)
+        let picks = std.tasks.for_n_bounded(sprints.len(), cfg.parallel) { i => ask_sprint(cfg, sprints[i], terms) }
+        let log: Vec<str> = []
+        for i in 0..picks.len() {
+            let p: view Pick = picks[i]
+            log.push("{\"id\":$i,\"turn\":${quoted(p.turn)},\"height\":${quoted(p.height)},\"ms\":${num64(p.ms)},\"error\":${quoted(p.error)},\"text\":${quoted(p.text)}}")
+        }
+        save(std.path.join(cfg.out_dir, "clicks.jsonl"), "${std.text.join(log, "\n")}\n")?
+        let replay = sniper_replay(cfg.model, cfg.seed)
+        let (landed, _) = play_sprints(sprints, picks, terms, mut replay)
+        rows.push(report_sniper(cfg.model, if cfg.coords { "${cfg.input}, coordinates" } else { cfg.input.clone() }, sprints, picks, landed)?)
+        for p in picks {
+            if !p.error.is_empty() {
+                std.sys.Stdio.write_out("First failure: ${p.error}\n")?
+                break
+            }
+        }
+    }
+    save(std.path.join(cfg.out_dir, "result.json"), "${sniper_result(terms, cfg.seed, sprints.len(), rows)}\n")?
+}
+
+priv fn with_sign(x: f64, digits: u8) -> str {
+    let s = fixed64(x, digits)
+    if s.starts_with("-") { s } else { "+$s" }
+}
+
+priv fn report_sniper(name: str, input: str, sprints: Vec<Sprint>, picks: Vec<Pick>, landed: Vec<Impact>) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (line, row) = sniper_row(name, input, sprints, picks, landed)
+    std.sys.Stdio.write_out(line)?
+    row
+}
+
+/// The scores of a player, as a line to print and as JSON.
+priv fn sniper_row(name: str, input: str, sprints: Vec<Sprint>, picks: Vec<Pick>, landed: Vec<Impact>) -> (str, str) {
+    let (hits, failed, late, behind) = (0u64, 0u64, 0u64, 0u64)
+    // By distance, and then to the left and to the right: all shots and the hits.
+    let parts: [(u64, u64); 5] = [(0, 0); 5]
+    let off: Vec<f64> = []
+    let ahead_deg: Vec<f64> = []
+    let ahead_m: Vec<f64> = []
+    let lead: Vec<f64> = []
+    let times: Vec<f64> = []
+    for i in 0..landed.len() {
+        let r: view Impact = landed[i]
+        for k in [sprints[i].far, if sprints[i].side < 0.0 { 3 } else { 4 }] {
+            parts[k].0 += 1
+            if r.hit { parts[k].1 += 1 }
+        }
+        if r.hit { hits += 1 }
+        if !picks[i].error.is_empty() { failed += 1 } else { times.push(picks[i].ms) }
+        if r.late { late += 1 }
+        if r.fired {
+            off.push(r.off.to_f64())
+            ahead_deg.push(r.ahead_deg.to_f64())
+            ahead_m.push(r.ahead_m.to_f64())
+            lead.push(r.lead.to_f64())
+            if r.ahead_m < 0.0 { behind += 1 }
+        }
+    }
+    off.sort()
+    ahead_deg.sort()
+    ahead_m.sort()
+    lead.sort()
+    times.sort()
+    let shares: Vec<f32> = [percent(p.1, p.0) for p in parts]
+    let n = landed.len()
+    let label = if input.is_empty() { name.clone() } else { "$name ($input)" }
+    ("${left(label, 40)} ${right("${fixed(percent(hits, n), 0)}%", 5)}  ${std.text.join([right("${fixed(x, 0)}%", 7) for x in shares], "")} ${right(fixed64(at_share(off, 0.5), 2), 8)} ${right(with_sign(at_share(ahead_deg, 0.5), 2), 13)} ${right(with_sign(at_share(ahead_m, 0.5), 2), 11)} ${right("${fixed64(at_share(lead, 0.5) * 100.0, 0)}%", 6)} ${right(fixed64(at_share(times, 0.5), 0), 13)}${if failed > 0 { "   $failed failed" } else { "" }}${if late > 0 { "   $late late" } else { "" }}\n", "{\"name\":${quoted(name)},\"input\":\"$input\",\"hits\":${num(percent(hits, n))},\"80 m\":${num(shares[0])},\"100 m\":${num(shares[1])},\"120 m\":${num(shares[2])},\"left\":${num(shares[3])},\"right\":${num(shares[4])},\"off_deg\":${num64(at_share(off, 0.5))},\"ahead_deg\":${num64(at_share(ahead_deg, 0.5))},\"ahead_m\":${num64(at_share(ahead_m, 0.5))},\"behind\":$behind,\"fired\":${off.len()},\"lead\":${num64(at_share(lead, 0.5))},\"p50_ms\":${num64(at_share(times, 0.5))},\"p95_ms\":${num64(at_share(times, 0.95))},\"late\":$late,\"failed\":$failed}")
+}

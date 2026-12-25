@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, onMount, onCleanup, For, Index, Show } from 'solid-js';
 import { createArenaEngine, cssColor } from './arena3d';
 import Method, { SECTIONS } from './Method';
-import Info, { settingsOf } from './Info';
+import Info, { metersOff, settingsOf } from './Info';
 import { mirror } from './mirror';
 
 const CAMERAS = [
@@ -20,6 +20,16 @@ const AIM_ROBOTS = [
   ['robot-1', 'Works out the speed'],
   ['robot-2', 'Aims where the target is']
 ];
+const SNIPER_ROBOTS = [
+  ['robot-0', 'Knows the path'],
+  ['robot-1', 'Works out the speed'],
+  ['robot-2', 'Guesses the speed'],
+  ['robot-3', 'Forgets the bullet'],
+  ['robot-4', 'Aims where the person is'],
+  ['robot-5', 'Always aims at the middle']
+];
+// The three tests with a sniper scope. All of them have robots, so there is something to see before any model has played.
+const SNIPER_TESTS = [['text', false], ['picture', false], ['picture', true]].map(([input, coords]) => ({ input, coords, react_ms: 1000, calls: 50, seed: 1, players: [] }));
 const SPECIAL = { 'clef-4bit': 'Clef 27B', 'gpt-6-luna-decisions': 'GPT-6 Luna', 'gpt-6-luna': 'GPT-6 Luna', bot: 'Built-in bot', oracle: 'Simple rules', 'd1-600m': 'D1 Omni 600M' };
 
 /** "LiquidAI/d1-Omni-2B-MLX-8bit" as people would write it. */
@@ -37,7 +47,7 @@ function nice(id) {
 const PUBLIC = location.hostname === 'fpsbench.vas.sh' || new URLSearchParams(location.search).has('github');
 const GITHUB = 'https://raw.githubusercontent.com/vasanthsreeram/fpsbench/results/';
 async function load(url) {
-  const file = url === '/api/board' ? 'board.json' : url.match(/^\/api\/((aim|still|range)\/.+)$/)?.[1] + '.json';
+  const file = url === '/api/board' ? 'board.json' : url.match(/^\/api\/((aim|still|sniper|range)\/.+)$/)?.[1] + '.json';
   if (PUBLIC && !file.startsWith('undefined')) {
     try {
       const res = await fetch(GITHUB + file.replaceAll(':', '-'));
@@ -55,7 +65,7 @@ const SETTINGS = {
   answer: ['Answers in', { angles: 'Angles', coordinates: 'Coordinates' }],
   time: ['Time', { second: '1 second', half: 'Half a second' }]
 };
-const ONLY_TIME = { still: 'No delay', range: 'As long as it takes' };
+const ONLY_TIME = { still: 'No delay', sniper: '1 second', range: 'As long as it takes' };
 const MEANS = {
   angles: 'How far to turn, in degrees. This tests a sense of the real space.',
   coordinates: 'Column and row in the picture. This tests pointing at what it sees.'
@@ -63,9 +73,11 @@ const MEANS = {
 const START = { sees: 'numbers', answer: 'angles', time: 'second' };
 /** The settings of a round, or nothing if it was asked in another way and can't be ranked with the rest. */
 function settingOf(row) {
-  const input = row.result.players.at(-1)?.input || '';
-  if (!input || input.startsWith('both') || input.includes('plain') || row.note?.includes('older wording')) return null;
-  return { sees: input.startsWith('picture') ? 'pictures' : 'numbers', answer: input.includes('coordinates') ? 'coordinates' : 'angles', time: row.result.react_ms === 500 ? 'half' : 'second' };
+  const { result } = row;
+  // A row with only robots says itself what it is.
+  const input = result.players.at(-1)?.input || (row.robots ? `${result.input}${result.coords ? ', coordinates' : ''}` : '');
+  if (!input || input.startsWith('both') || input.includes('plain') || row.note?.includes('older wording') || (result.method && result.react_ms !== 1000)) return null;
+  return { sees: input.startsWith('picture') ? 'pictures' : 'numbers', answer: input.includes('coordinates') ? 'coordinates' : 'angles', time: result.react_ms === 500 ? 'half' : 'second' };
 }
 /** The settings that exist and are closest to the wish. What was pressed last counts most. */
 function closest(rows, wish) {
@@ -83,7 +95,7 @@ function rangeModels(rows, api) {
   for (const { run, note, result } of rows) {
     const p = result.players.at(-1);
     if (!p?.input) continue;
-    const r = { run, note, ...p, scored: p.failed * 10 <= result.calls, url: `${api}/${run}` };
+    const r = { run, note, calls: result.calls, ...p, scored: p.failed * 10 <= result.calls, url: `${api}/${run}` };
     const name = nice(p.name);
     if (!models.has(name)) models.set(name, { name, local: isLocal(p.name), runs: [] });
     models.get(name).runs.push(r);
@@ -94,7 +106,7 @@ function rangeModels(rows, api) {
 }
 
 /** Still targets come first, for everybody who comes without a special address. */
-const tabOf = (query) => (['aim', 'range', 'matches'].includes(query.get('tab')) ? query.get('tab') : 'still');
+const tabOf = (query) => (['aim', 'sniper', 'range', 'matches'].includes(query.get('tab')) ? query.get('tab') : 'still');
 
 export default function App() {
   let canvasRef, stageRef, engine, lastTime = -1, asked = 0;
@@ -118,14 +130,17 @@ export default function App() {
 
   const kind = () => (tab() === 'matches' ? 'range' : tab());
   const rounds = () => board()?.[kind()] || [];
-  const setting = createMemo(() => closest(rounds(), wish()));
-  const exists = (k, id) => rounds().some((r) => settingOf(r)?.[k] === id);
-  const shown = createMemo(() => rounds().filter((r) => { const x = settingOf(r); return x && Object.keys(SETTINGS).every((k) => x[k] === setting()[k]); }));
+  /** The rounds of the robots alone, one for each combination of settings. Only the sniper test has them. */
+  const lone = createMemo(() => (tab() === 'sniper' ? (board()?.sniper_robots || SNIPER_TESTS).map((result) => ({ robots: true, result })) : []));
+  const setting = createMemo(() => closest([...rounds(), ...lone()], wish()));
+  const exists = (k, id) => [...rounds(), ...lone()].some((r) => settingOf(r)?.[k] === id);
+  const fits = (r) => { const x = settingOf(r); return x && Object.keys(SETTINGS).every((k) => x[k] === setting()[k]); };
+  const shown = createMemo(() => rounds().filter(fits));
   const models = createMemo(() => rangeModels(shown(), `/api/${kind()}`));
   const robots = createMemo(() => {
-    const scores = shown()[0]?.result.players || [];
-    const half = kind() === 'aim' && setting().time === 'half' ? '-half' : '';
-    return (kind() === 'range' ? ROBOTS : AIM_ROBOTS).map(([run, name], i) => ({ name, url: `/api/${kind()}/${run}${half}`, ...(scores[i] ? { hits: scores[i].hits } : {}) }));
+    const scores = (lone().find(fits) || shown()[0])?.result.players || [];
+    const half = kind() === 'sniper' ? { numbers: '-text', pictures: setting().answer === 'angles' ? '-angles' : '-coords' }[setting().sees] : kind() === 'aim' && setting().time === 'half' ? '-half' : '';
+    return ({ range: ROBOTS, sniper: SNIPER_ROBOTS }[kind()] || AIM_ROBOTS).map(([run, name], i) => ({ name, url: `/api/${kind()}/${run}${half}`, ...(scores[i] ? { hits: scores[i].hits } : {}) }));
   });
   const fighters = createMemo(() =>
     (board()?.live || [])
@@ -145,6 +160,7 @@ export default function App() {
       if (data.calls) mirror(data);
       setReplay(data);
       setTime((lastTime = 0));
+      engine.setZoom(data.calls?.[0]?.scope?.zoom || 1);
       engine.loadReplay(data);
       engine.setSelectedAgent(0);
       engine.setKillSlowMo(false);
@@ -196,7 +212,8 @@ export default function App() {
     setTab(which);
     // The round in the address decides, and without one the settings in it.
     const row = rounds().find((r) => `/api/${kind()}/${r.run}` === url);
-    setWish((row && settingOf(row)) || wishOf(query));
+    const alone = url?.match(/^\/api\/sniper\/robot-\d-(angles|coords|text)$/)?.[1];
+    setWish((row && settingOf(row)) || (alone ? { sees: alone === 'text' ? 'numbers' : 'pictures', answer: alone === 'coords' ? 'coordinates' : 'angles', time: 'second' } : wishOf(query)));
     const run = models().flatMap((m) => m.runs.map((r) => [m, r])).find(([, r]) => r.url === url);
     const f = fighters().find((x) => x.seeds.some((s) => url === `/runs/${s}/replay.json`));
     const robot = robots().find((r) => r.url === url);
@@ -213,6 +230,7 @@ export default function App() {
     }
     setTab(which);
     if (which !== 'matches' && models()[0]) watchRun(models()[0], models()[0].runs[0]);
+    else if (which === 'sniper') watch(robots()[0].name, robots()[0].url);
     if (which === 'matches') {
       const f = fighters().find((x) => !x.base && x.seeds.length) || fighters()[0];
       if (f) watchMatch(f, f.seeds[0]);
@@ -222,8 +240,11 @@ export default function App() {
   function choose(k, id) {
     if (setting()[k] === id) return;
     setWish({ ...setting(), [k]: id, last: k });
-    const m = models().find((x) => x.name === pick()?.name) || models()[0];
-    if (m) watchRun(m, m.runs[0]);
+    const same = (x) => x.name === pick()?.name;
+    const m = models().find(same) || models()[0];
+    const robot = tab() === 'sniper' && !models().some(same) && (robots().find(same) || (!m && robots()[0]));
+    if (robot) watch(robot.name, robot.url);
+    else if (m) watchRun(m, m.runs[0]);
   }
   function look(c) {
     setCam(c);
@@ -252,7 +273,7 @@ export default function App() {
     const c = calls()?.[at()];
     if (!c) return null;
     const done = time() >= (c.lands ?? c.shot);
-    return { ...c, done, how: outcome(c), think: Math.min(1, Math.max(0, (time() - c.look) / (c.shot - c.look))) };
+    return { ...c, done, flying: Math.min(1, Math.max(0, (time() - c.shot) / (c.lands - c.shot))), how: outcome(c), think: Math.min(1, Math.max(0, (time() - c.look) / (c.shot - c.look))) };
   });
   const score = createMemo(() => {
     const done = (calls() || []).filter((c) => (c.lands ?? c.shot) <= time());
@@ -263,8 +284,9 @@ export default function App() {
   const settings = createMemo(() => {
     const rows = shown();
     const row = rows.find((r) => `/api/${kind()}/${r.run}` === pick()?.url);
-    if (tab() === 'matches' || !(row || rows[0])) return [];
-    return settingsOf(kind(), (row || rows[0]).result, row?.result.players.at(-1).input || '', !row);
+    const base = row || lone().find(fits) || rows[0];
+    if (tab() === 'matches' || !base) return [];
+    return settingsOf(kind(), base.result, row?.result.players.at(-1).input || (base.robots ? setting().answer : ''), !row);
   });
 
   /* Matches */
@@ -297,7 +319,9 @@ export default function App() {
       onFrame(s) {
         // Closer once the first turn is done, as the model sees it.
         const c = calls()?.findLast((x) => x.start <= s.time);
-        engine?.setZoom(cam() === 'pov' && c?.turned !== undefined && !c.late && s.time >= c.turned && s.time < c.lands + 0.45 ? (['sniper', 'far'].includes(c.drill) ? 4 : 2) : 1);
+        // In the sniper test everything is seen through the scope.
+        if (c?.scope) engine?.setZoom(cam() === 'pov' ? c.scope.zoom : 1);
+        else engine?.setZoom(cam() === 'pov' && c?.turned !== undefined && !c.late && s.time >= c.turned && s.time < c.lands + 0.45 ? (c.drill === 'far' ? 4 : 2) : 1);
         placeTags(s.labels);
         setFocus(s.focusId);
         setAgents(s.frame.agents);
@@ -361,6 +385,7 @@ export default function App() {
           <div class="tabs" role="group" aria-label="Test">
             <button aria-pressed={!reading() && tab() === 'still'} onClick={() => open('still')}>Still</button>
             <button aria-pressed={!reading() && tab() === 'aim'} onClick={() => open('aim')}>Moving</button>
+            <button aria-pressed={!reading() && tab() === 'sniper'} onClick={() => open('sniper')}>Sniper</button>
             <button aria-pressed={!reading() && tab() === 'range'} onClick={() => open('range')}>Easy</button>
             <button aria-pressed={!reading() && tab() === 'matches'} onClick={() => open('matches')}>Matches</button>
           </div>
@@ -373,7 +398,7 @@ export default function App() {
         </Show>
 
         <Show when={!reading() && tab() !== 'matches'}>
-          <p class="about">{{ still: 'The targets stand still. The model turns, looks again from closer, corrects and shoots.', aim: 'The targets move. The model turns, looks again from closer, corrects and shoots. It has to aim ahead.', range: 'The first, easier test: one turn, then the shot. In numbers it is also told how fast the targets move.' }[tab()]}</p>
+          <p class="about">{{ still: 'The targets stand still. The model turns, looks again from closer, corrects and shoots.', aim: 'The targets move. The model turns, looks again from closer, corrects and shoots. It has to aim ahead.', sniper: 'One person runs past, far away, seen through a scope. The model looks once and shoots once. It has to work out where the person will be when the bullet lands.', range: 'The first, easier test: one turn, then the shot. In numbers it is also told how fast the targets move.' }[tab()]}</p>
           <div class="asked-for">
             <For each={Object.entries(SETTINGS)}>
               {([k, [name, choices]]) => (
@@ -389,6 +414,7 @@ export default function App() {
             </For>
             <p>{MEANS[setting().answer]}</p>
           </div>
+          <Show when={board() && !models().length}><p class="about">No model has played this yet.</p></Show>
           <ol class="list">
             <For each={models()}>
               {(m) => {
@@ -407,8 +433,9 @@ export default function App() {
                           <div><dt>Each answer</dt><dd>{seconds(run().p50_ms)}</dd></div>
                           <Show when={run().flick_off !== undefined}><div><dt>First turn off</dt><dd>{run().flick_off.toFixed(1)}°</dd></div></Show>
                           <div><dt>Shot off</dt><dd>{run().off_deg > 0 ? `${run().off_deg.toFixed(1)}°` : 'never fired'}</dd></div>
+                          <Show when={run().fired}><div><dt>{run().ahead_m < 0 ? 'Behind by' : 'Ahead by'}</dt><dd>{Math.abs(run().ahead_m).toFixed(1)} m</dd></div></Show>
                         </dl>
-                        <Show when={!run().scored}><p>Gave no usable answer to {run().failed} of {tab() === 'range' ? 48 : 50} shots.</p></Show>
+                        <Show when={!run().scored}><p>Gave no usable answer to {run().failed} of {run().calls} shots.</p></Show>
                         <Show when={run().note}><p>Note: {run().note}.</p></Show>
                       </div>
                     </Show>
@@ -417,7 +444,7 @@ export default function App() {
               }}
             </For>
           </ol>
-          <Show when={setting().answer === 'angles'}>
+          <Show when={setting().answer === 'angles' || tab() === 'sniper'}>
             <h2>To compare: robots</h2>
             <ul class="small">
               <For each={robots()}>
@@ -475,12 +502,14 @@ export default function App() {
 
           <Show when={calls() && call()}>
             <div class="order" style={{ '--c': color(call().target_id) }}>
-              <span>Shoot</span> <b>{replay().operators[call().target_id].name.toLowerCase()}</b>
-              <i><em style={{ transform: `scaleX(${call().think})` }} /></i>
+              <Show when={call().scope} fallback={<><span>Shoot</span> <b>{replay().operators[call().target_id].name.toLowerCase()}</b></>}>
+                <Show when={time() >= call().shot && !call().late && !call().error} fallback={<><span>Shoot</span> <b>the person</b></>}><span>Bullet</span> <b>{call().done ? 'landed' : 'in the air'}</b></Show>
+              </Show>
+              <i><em style={{ transform: `scaleX(${call().scope && time() >= call().shot ? call().flying : call().think})` }} /></i>
             </div>
             <div class="count"><b>{score().hits}</b> of {score().shots}<small>hits</small></div>
             <Show when={call().done}>
-              <div class={`result ${call().how}`}>{WORD[call().how]}<small>{call().how === 'late' ? `took ${seconds(call().latency_ms)}` : `${call().error_deg.toFixed(1)}° off${tab() === 'still' && !call().latency_ms ? '' : ` after ${seconds(call().latency_ms)}`}`}</small></div>
+              <div class={`result ${call().how}`}>{WORD[call().how]}<small>{call().how === 'late' ? `took ${seconds(call().latency_ms)}` : call().error ? 'no usable answer' : call().scope ? `${call().error_deg.toFixed(1)}° off, ${metersOff(call().ahead_m)}` : `${call().error_deg.toFixed(1)}° off${tab() === 'still' && !call().latency_ms ? '' : ` after ${seconds(call().latency_ms)}`}`}</small></div>
             </Show>
           </Show>
 

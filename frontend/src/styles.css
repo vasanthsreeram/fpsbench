@@ -28,7 +28,7 @@ ol, ul { list-style: none; }
 .panel { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--seam) transparent; padding-bottom: 28px; background: var(--wall); border-right: 5px solid var(--blue); }
 .head { padding: 20px 22px 0; }
 h1 { font: 700 38px/1 var(--sign); letter-spacing: -0.01em; }
-.tabs { display: flex; gap: 22px; margin-top: 14px; border-bottom: 2px solid var(--seam); }
+.tabs { display: flex; justify-content: space-between; gap: 8px; margin-top: 14px; border-bottom: 2px solid var(--seam); }
 .tabs button { margin-bottom: -2px; padding: 6px 0 8px; font-size: 17px; font-weight: 600; color: var(--soft); border-bottom: 4px solid transparent; }
 .tabs button:hover { color: var(--ink); }
 .tabs [aria-pressed='true'] { color: var(--ink); border-color: var(--blue); }
@@ -146,11 +146,13 @@ h3 b { font-weight: 600; color: #fff; }
 
 @media (max-width: 1240px) {
   .app { grid-template-columns: 300px minmax(0, 1fr); }
+  .tabs button { font-size: 15px; }
   .deck { flex-direction: column; align-items: stretch; gap: 10px; }
   .track { flex: none; }
 }
 @media (max-width: 860px) {
   body { overflow: auto; background: var(--wall); }
+  .tabs button { font-size: 17px; }
   .app { display: flex; flex-direction: column-reverse; justify-content: flex-end; height: auto; }
   .panel { overflow: visible; border: 0; }
   /* The range and its controls stay in sight while the rest moves below them. */

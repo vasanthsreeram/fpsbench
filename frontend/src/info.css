@@ -71,3 +71,14 @@ dialog::backdrop { background: rgb(21 24 27 / 0.7); }
   .looks { padding-top: 0; }
   .paper { padding: 16px 16px 24px; }
 }
+
+/* The lane of the sniper test from above: where the person was, and where the bullet landed */
+.flight-lane { position: relative; height: 78px; margin-top: 4px; }
+.flight-lane::before { content: ''; position: absolute; inset: 31px 0 25px; background: var(--wall-dark); }
+.flight-lane i { position: absolute; top: 33px; width: 18px; height: 18px; margin-left: -9px; }
+.flight-was { border: 2px dashed var(--soft); }
+.flight-now { background: #f59e0b; border: 2px solid var(--ink); }
+.flight-lane b { position: absolute; top: 25px; width: 3px; height: 34px; margin-left: -1.500px; background: var(--blue); }
+.flight-lane small { position: absolute; bottom: 2px; transform: translateX(-50%); font-size: 14px; color: var(--soft); }
+.flight-lane .flight-top { top: 3px; bottom: auto; color: #0f4fae; }
+.flight-list { min-height: 66px; }

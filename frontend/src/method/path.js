@@ -9,7 +9,6 @@ export const EYE = 1.6;
 export const LOOK = 1.1; // The first look comes this long after the targets are up.
 /** How far away and how high the levels are. */
 export const TIERS = [[10, 0], [15, 2], [20, 4.7], [34, 9], [46, 13], [58, 17]];
-const BULLET = 120;
 
 /** Path.at */
 export function at(p, t) {
@@ -26,17 +25,6 @@ export function at(p, t) {
 
 /** Turn and height from the eye to a target's chest. */
 export const chest = ([x, y, z]) => [deg(atan2(x, z)), deg(atan2(y + 1 - EYE, hypot(x, z)))];
-
-/** How long the sniper bullet needs. All other shots arrive at once. */
-export function flight(p, t) {
-  if (p.way !== 'sniper') return 0;
-  let s = 0;
-  for (let i = 0; i < 6; i++) {
-    const [x, y, z] = at(p, t + s);
-    s = hypot(x, y + 1 - EYE, z) / BULLET;
-  }
-  return s;
-}
 
 /** Does a shot in this direction hit a target that stands here? The body is a box and the head is a ball. */
 export function hits([x, y, z], yaw, pitch) {

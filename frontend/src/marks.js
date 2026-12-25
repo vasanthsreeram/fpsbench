@@ -27,10 +27,22 @@ function degrees(g, zoom) {
   }
   bars(g, [...all, ...CROSS]);
 }
-/** The numbers of the columns and rows along the edges. */
-function grid(g) {
+/** The numbers of the columns and rows along the edges, or through the big scope the degrees from the crosshair. */
+function grid(g, zoom) {
   g.fillStyle = '#000';
   for (const [x, y, w, h] of [[0, 0, W, 16], [0, H - 16, W, 16], [0, 0, 22, H], [W - 22, 0, 22, H]]) g.fillRect(x, y, w, h);
+  if (zoom) {
+    const focal = (W / 2 / Math.tan((48 * Math.PI) / 180)) * zoom;
+    for (let d = -7; d <= 7; d++) {
+      const p = focal * Math.tan((d * Math.PI) / 180);
+      for (const y of [8, H - 8]) label(g, `${Math.abs(d)}`, X + p, y, 'center');
+      for (const y of [16, H - 20]) g.fillRect(Math.round(X + p) - 1, y, 2, 4);
+      if (Math.abs(d) > 4) continue;
+      for (const x of [11, W - 11]) label(g, `${Math.abs(d)}`, x, Y + p, 'center');
+      for (const x of [22, W - 26]) g.fillRect(x, Math.round(Y + p) - 1, 4, 2);
+    }
+    return bars(g, CROSS);
+  }
   for (let n = 4; n < W / 8 - 2; n += 4) for (const y of [8, H - 8]) label(g, `${n}`, n * 8 + 4, y, 'center');
   for (let n = 3; n < H / 8 - 1; n += 3) for (const x of [11, W - 11]) label(g, `${n}`, x, n * 8 + 4, 'center');
   bars(g, CROSS);
@@ -38,6 +50,7 @@ function grid(g) {
 /** `ago` is written on the picture when there are several. */
 export function mark(g, { zoom, cells, ago }) {
   if (cells) grid(g);
+  else if (zoom === 8) grid(g, zoom);
   else degrees(g, zoom);
   if (ago === undefined) return;
   const s = ago ? `${ago.toFixed(2)} s AGO` : 'NOW';
