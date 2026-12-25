@@ -653,6 +653,79 @@
    }
   },
   {
+   "run": "d1.3-text",
+   "note": "answer time includes the way there and back over the network",
+   "result": {
+    "version": 3,
+    "react_ms": 1000,
+    "still": true,
+    "seed": 1,
+    "calls": 50,
+    "players": [
+     {
+      "name": "knows the path",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "works out the speed",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "aims where the target is",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "liquid/d1.3",
+      "input": "text",
+      "hits": 52.0,
+      "near": 52.0,
+      "far": 52.0,
+      "aim_only": 52.0,
+      "wrong_target": 2,
+      "flick_off": 0.4653617739677429,
+      "off_deg": 0.7787874937057495,
+      "p50_ms": 427.0,
+      "p95_ms": 616.0,
+      "late": 0,
+      "failed": 0
+     }
+    ]
+   }
+  },
+  {
    "run": "gemini-decision-2-picture",
    "note": "answer time includes the way there and back over the network",
    "result": {
@@ -792,6 +865,79 @@
       "off_deg": 0.5881596207618713,
       "p50_ms": 1134.0,
       "p95_ms": 2645.0,
+      "late": 0,
+      "failed": 0
+     }
+    ]
+   }
+  },
+  {
+   "run": "gemini-decision-2-text",
+   "note": "answer time includes the way there and back over the network",
+   "result": {
+    "version": 3,
+    "react_ms": 1000,
+    "still": true,
+    "seed": 1,
+    "calls": 50,
+    "players": [
+     {
+      "name": "knows the path",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "works out the speed",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "aims where the target is",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "google/gemini-decision-2",
+      "input": "text",
+      "hits": 96.0,
+      "near": 100.0,
+      "far": 92.0,
+      "aim_only": 96.0,
+      "wrong_target": 0,
+      "flick_off": 0.5656484365463257,
+      "off_deg": 0.10294205695390701,
+      "p50_ms": 346.0,
+      "p95_ms": 520.0,
       "late": 0,
       "failed": 0
      }
@@ -945,6 +1091,79 @@
    }
   },
   {
+   "run": "guardian-1-decider-text",
+   "note": "answer time includes the way there and back over the network",
+   "result": {
+    "version": 3,
+    "react_ms": 1000,
+    "still": true,
+    "seed": 1,
+    "calls": 50,
+    "players": [
+     {
+      "name": "knows the path",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "works out the speed",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "aims where the target is",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "perplexity/guardian-1-decider",
+      "input": "text",
+      "hits": 46.0,
+      "near": 56.0,
+      "far": 36.0,
+      "aim_only": 46.0,
+      "wrong_target": 0,
+      "flick_off": 0.7040753960609436,
+      "off_deg": 2.5491602420806885,
+      "p50_ms": 287.0,
+      "p95_ms": 364.0,
+      "late": 0,
+      "failed": 0
+     }
+    ]
+   }
+  },
+  {
    "run": "jev-1.16-picture",
    "note": "answer time includes the way there and back over the network",
    "result": {
@@ -1084,6 +1303,79 @@
       "off_deg": 0.5927345752716064,
       "p50_ms": 558.0,
       "p95_ms": 790.0,
+      "late": 0,
+      "failed": 0
+     }
+    ]
+   }
+  },
+  {
+   "run": "jev-1.16-text",
+   "note": "answer time includes the way there and back over the network",
+   "result": {
+    "version": 3,
+    "react_ms": 1000,
+    "still": true,
+    "seed": 1,
+    "calls": 50,
+    "players": [
+     {
+      "name": "knows the path",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "works out the speed",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "aims where the target is",
+      "input": "",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.44012778997421265,
+      "off_deg": 0.08089330792427063,
+      "p50_ms": 1000.0,
+      "p95_ms": 1000.0,
+      "late": 0,
+      "failed": 0
+     },
+     {
+      "name": "typesafe/jev-1.16",
+      "input": "text",
+      "hits": 100.0,
+      "near": 100.0,
+      "far": 100.0,
+      "aim_only": 100.0,
+      "wrong_target": 0,
+      "flick_off": 0.4653617739677429,
+      "off_deg": 0.104728564620018,
+      "p50_ms": 258.0,
+      "p95_ms": 372.0,
       "late": 0,
       "failed": 0
      }
