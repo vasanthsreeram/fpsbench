@@ -100,7 +100,7 @@ export default function Ways() {
     <figure ref={clock.root}>
       <div class="m-pair m-wide">
         <div><h5>Angles</h5><Drawing clock={clock} draw={view(false)} shape="16 / 9" label={`The model picks how far to turn: ${angles.join(' and ')}. The crosshair goes there.`} /><Out one={angles[0]} two={angles[1]} /></div>
-        <div><h5>Column and row</h5><Drawing clock={clock} draw={view(true)} shape="16 / 9" label={`The model picks a place on the picture: ${names.join(' and ')}. The crosshair goes to the middle of that cell.`} /><Out one={names[0]} two={names[1]} /></div>
+        <div><h5>Coordinates</h5><Drawing clock={clock} draw={view(true)} shape="16 / 9" label={`The model picks a place on the picture: ${names.join(' and ')}. The crosshair goes to the middle of that cell.`} /><Out one={names[0]} two={names[1]} /></div>
       </div>
       <Bar clock={clock} name="two ways to answer" step={5} say={say} />
       <figcaption>The first turn in the still test, answered in two ways. The orange target is called. The round glass shows its place 5 times larger, with the steps the model can pick from.</figcaption>

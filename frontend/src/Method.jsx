@@ -69,7 +69,7 @@ export default function Method(props) {
 
         <section id="input">
           <h3>What the model gets and answers</h3>
-          <p>In each round the model gets numbers only or pictures only. The list of runs under a model says which: text means numbers.</p>
+          <p>In each round the model gets numbers only or pictures only. <b>Sees</b> says which, at the left of every test.</p>
           <dl>
             <dt>Numbers only</dt>
             <dd>For each target: how far away it is, and its angles from the crosshair now and 0.25, 0.5, 0.75 and 1 second ago. If the targets move, also the angles where each one turns around. The speed is never given.</dd>
@@ -82,7 +82,7 @@ export default function Method(props) {
             <dd>Up to 35 degrees left or right, 10 down and 20 up, in whole degrees.</dd>
             <dt>Correction</dt>
             <dd>Up to 35 degrees left or right, and 12 up or down. The steps are 0.2 degrees near the crosshair, then 0.5, then 1.</dd>
-            <dt>Column and row</dt>
+            <dt>Coordinates</dt>
             <dd>A separate test with its own scores, for still targets and pictures. The picture has a grid of 96 columns and 54 rows, with the numbers along its edges. The model names the column and the row of the target, and the crosshair turns to the middle of that cell. No angles are needed.</dd>
           </dl>
           <p>Angles and coordinates test different things. Angles ask if the model understands the space around it: how far do I have to turn? Coordinates ask if it can point at what it sees. So they have separate scores.</p>

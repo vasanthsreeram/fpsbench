@@ -48,38 +48,36 @@ async function load(url) {
   if (!res.ok) throw new Error(`the server answered ${res.status}`);
   return res.json();
 }
-/* Rounds that must not share a ranking: the two ways to answer test different things, and less time is an easier test.
-   A tab gets a switch when it has rounds of both kinds. The first choice is where it starts. */
-const ANSWER = {
-  key: 'answer', label: 'How the model answers',
-  of: (row) => (row.result.players.at(-1)?.input?.includes('coordinates') ? 'coordinates' : 'angles'),
-  choices: {
-    angles: ['Angles', 'Does it know how far to turn? This tests a sense of the real space.'],
-    coordinates: ['Coordinates', 'Can it point at the place where it sees the target in the picture?']
-  }
+/* Every tab has the same three settings, and a list only ever holds rounds with the same ones. So each model has one
+   score in it, and nothing is ranked against a different test. */
+const SETTINGS = {
+  sees: ['Sees', { numbers: 'Numbers', pictures: 'Pictures' }],
+  answer: ['Answers in', { angles: 'Angles', coordinates: 'Coordinates' }],
+  time: ['Time', { second: '1 second', half: 'Half a second' }]
 };
-const TIME = {
-  key: 'time', label: 'Time until each move',
-  of: (row) => (row.result.react_ms === 500 ? 'half' : 'second'),
-  choices: {
-    second: ['1 second', 'Every move happens exactly 1 second after the look.'],
-    half: ['Half a second', 'Targets get less far, but a slow answer comes too late.']
-  }
+const ONLY_TIME = { still: 'No delay', range: 'As long as it takes' };
+const MEANS = {
+  angles: 'How far to turn, in degrees. This tests a sense of the real space.',
+  coordinates: 'Column and row in the picture. This tests pointing at what it sees.'
 };
-const SPLITS = { aim: TIME, still: ANSWER };
-const askedFor = (which, query) => { const s = SPLITS[which]; return s && query.get(s.key) in s.choices ? query.get(s.key) : s && Object.keys(s.choices)[0]; };
+const START = { sees: 'numbers', answer: 'angles', time: 'second' };
+/** The settings of a round, or nothing if it was asked in another way and can't be ranked with the rest. */
+function settingOf(row) {
+  const input = row.result.players.at(-1)?.input || '';
+  if (!input || input.startsWith('both') || input.includes('plain') || row.note?.includes('older wording')) return null;
+  return { sees: input.startsWith('picture') ? 'pictures' : 'numbers', answer: input.includes('coordinates') ? 'coordinates' : 'angles', time: row.result.react_ms === 500 ? 'half' : 'second' };
+}
+/** The settings that exist and are closest to the wish. What was pressed last counts most. */
+function closest(rows, wish) {
+  const worth = (x) => ['time', 'answer', 'sees'].reduce((sum, k, i) => sum + (x[k] === wish[k] ? (k === wish.last ? 10 : i + 1) : 0), 0);
+  const best = rows.map(settingOf).filter(Boolean).reduce((a, b) => (a && worth(a) >= worth(b) ? a : b), null);
+  return best || START;
+}
+const wishOf = (query) => Object.fromEntries(Object.keys(SETTINGS).map((k) => [k, query.get(k) in SETTINGS[k][1] ? query.get(k) : k === 'sees' && query.get('answer') === 'coordinates' ? 'pictures' : START[k]]));
 const isLocal = (id) => /^(LiquidAI|mlx-community)\//.test(id);
 const seconds = (ms) => (ms <= 0 ? 'no time' : ms < 95 ? `${ms.toFixed(0)} ms` : `${(ms / 1000).toFixed(ms < 9950 ? 1 : 0)} s`);
 const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
-const wayOf = (input, still) => {
-  const sees = input.startsWith('both') ? 'Text and picture' : input.startsWith('picture') ? 'Picture' : 'Text';
-  if (input.includes("coordinates")) return `${sees}, coordinates`;
-  if (input === "picture" && still) return `${sees}, angles`;
-  const ms = input.match(/(\d+) ms/)?.[1];
-  return input.includes('plain') ? `${sees}, plain question` : ms ? `${sees}, ${ms / 1000} s` : sees;
-};
-
-/** One entry for each model with all its runs, the best run first. */
+/** One entry for each model. Should it have several rounds with these settings, the best one counts. */
 function rangeModels(rows, api) {
   const models = new Map();
   for (const { run, note, result } of rows) {
@@ -103,7 +101,7 @@ export default function App() {
   const [board, setBoard] = createSignal(null);
   const [tab, setTab] = createSignal(['matches', 'range', 'still'].includes(query.get('tab')) ? query.get('tab') : 'aim');
   const [reading, setReading] = createSignal(query.get('tab') === 'method'); // The page "How it works"
-  const [method, setMethod] = createSignal(askedFor(tab(), query)); // The choice in the switch of this tab
+  const [wish, setWish] = createSignal(wishOf(query)); // The settings asked for. They stay when the tab changes.
   const [pick, setPick] = createSignal(null); // { name, url }
   const [replay, setReplay] = createSignal(null);
   const [problem, setProblem] = createSignal('');
@@ -117,13 +115,13 @@ export default function App() {
 
   const kind = () => (tab() === 'matches' ? 'range' : tab());
   const rounds = () => board()?.[kind()] || [];
-  const split = createMemo(() => (SPLITS[kind()] && new Set(rounds().map(SPLITS[kind()].of)).size > 1 ? SPLITS[kind()] : null));
-  const first = () => split() && method() === Object.keys(split().choices)[0];
-  const shown = createMemo(() => (split() ? rounds().filter((r) => split().of(r) === method()) : rounds()));
+  const setting = createMemo(() => closest(rounds(), wish()));
+  const exists = (k, id) => rounds().some((r) => settingOf(r)?.[k] === id);
+  const shown = createMemo(() => rounds().filter((r) => { const x = settingOf(r); return x && Object.keys(SETTINGS).every((k) => x[k] === setting()[k]); }));
   const models = createMemo(() => rangeModels(shown(), `/api/${kind()}`));
   const robots = createMemo(() => {
     const scores = shown()[0]?.result.players || [];
-    const half = kind() === 'aim' && method() === 'half' ? '-half' : '';
+    const half = kind() === 'aim' && setting().time === 'half' ? '-half' : '';
     return (kind() === 'range' ? ROBOTS : AIM_ROBOTS).map(([run, name], i) => ({ name, url: `/api/${kind()}/${run}${half}`, ...(scores[i] ? { hits: scores[i].hits } : {}) }));
   });
   const fighters = createMemo(() =>
@@ -150,7 +148,7 @@ export default function App() {
       look('pov');
       if (!playing()) toggle();
       if (reading()) engine.setPlaying(false);
-      else history.replaceState(null, '', `?tab=${tab()}${split() && !first() ? `&${split().key}=${method()}` : ''}&watch=${encodeURIComponent(url)}`);
+      else history.replaceState(null, '', `?tab=${tab()}${tab() === 'matches' ? '' : Object.keys(SETTINGS).filter((k) => setting()[k] !== START[k]).map((k) => `&${k}=${setting()[k]}`).join('')}&watch=${encodeURIComponent(url)}`);
     } catch (e) {
       if (mine === asked) setProblem(`This run could not be loaded: ${e.message}.`);
     } finally {
@@ -193,9 +191,9 @@ export default function App() {
     const url = query.get('watch');
     if (url && url === pick()?.url && which === tab()) return;
     setTab(which);
-    // The round in the address decides, and without one the choice that is in it.
+    // The round in the address decides, and without one the settings in it.
     const row = rounds().find((r) => `/api/${kind()}/${r.run}` === url);
-    setMethod(row && SPLITS[which] ? SPLITS[which].of(row) : which === 'still' && url?.includes('/robot-') ? 'angles' : askedFor(which, query));
+    setWish((row && settingOf(row)) || wishOf(query));
     const run = models().flatMap((m) => m.runs.map((r) => [m, r])).find(([, r]) => r.url === url);
     const f = fighters().find((x) => x.seeds.some((s) => url === `/runs/${s}/replay.json`));
     const robot = robots().find((r) => r.url === url);
@@ -210,7 +208,6 @@ export default function App() {
       history.pushState(null, '', `?tab=${which}`);
       read(false);
     }
-    if (which !== tab()) setMethod(askedFor(which, new URLSearchParams()));
     setTab(which);
     if (which !== 'matches' && models()[0]) watchRun(models()[0], models()[0].runs[0]);
     if (which === 'matches') {
@@ -218,10 +215,10 @@ export default function App() {
       if (f) watchMatch(f, f.seeds[0]);
     }
   }
-  /** The other choice of the switch: the same model there, or the best one. */
-  function answerIn(way) {
-    if (way === method()) return;
-    setMethod(way);
+  /** Another setting: the same model with it, or the best one. */
+  function choose(k, id) {
+    if (setting()[k] === id) return;
+    setWish({ ...setting(), [k]: id, last: k });
     const m = models().find((x) => x.name === pick()?.name) || models()[0];
     if (m) watchRun(m, m.runs[0]);
   }
@@ -373,15 +370,22 @@ export default function App() {
         </Show>
 
         <Show when={!reading() && tab() !== 'matches'}>
-          <p class="about">{tab() === 'still' ? '50 shots each at targets that stand still: a quick turn, a closer look, a correction, then the shot. No answer is too late.' : tab() === 'aim' ? '50 shots each: a quick turn, a closer look, a correction, then the shot. Everything happens a fixed time after the model looks, so it has to work out where the target will be.' : '48 shots each, with one turn a shot. The model is told how fast the targets move.'}</p>
-          <Show when={split()}>
-            <div class="pick-kind">
-              <div role="group" aria-label={split().label}>
-                <For each={Object.entries(split().choices)}>{([id, [name]]) => <button aria-pressed={method() === id} onClick={() => answerIn(id)}>{name}</button>}</For>
-              </div>
-              <p>{split().choices[method()]?.[1]}</p>
-            </div>
-          </Show>
+          <p class="about">{{ still: 'The targets stand still. The model turns, looks again from closer, corrects and shoots.', aim: 'The targets move. The model turns, looks again from closer, corrects and shoots. It has to aim ahead.', range: 'The first, easier test: one turn, then the shot. In numbers it is also told how fast the targets move.' }[tab()]}</p>
+          <div class="asked-for">
+            <For each={Object.entries(SETTINGS)}>
+              {([k, [name, choices]]) => (
+                <div role="group" aria-label={name}>
+                  <span>{name}</span>
+                  <Show when={k !== 'time' || tab() === 'aim'} fallback={<b>{ONLY_TIME[tab()]}</b>}>
+                    <For each={Object.entries(choices)}>
+                      {([id, text]) => <button aria-pressed={setting()[k] === id} disabled={!exists(k, id)} title={exists(k, id) ? undefined : 'No rounds yet'} onClick={() => choose(k, id)}>{text}</button>}
+                    </For>
+                  </Show>
+                </div>
+              )}
+            </For>
+            <p>{MEANS[setting().answer]}</p>
+          </div>
           <ol class="list">
             <For each={models()}>
               {(m) => {
@@ -397,17 +401,10 @@ export default function App() {
                     <Show when={on()}>
                       <div class="more">
                         <dl>
-                          <div><dt>{run().flick_off !== undefined ? 'Each answer' : 'Thinks for'}</dt><dd>{seconds(run().p50_ms)}</dd></div>
-                          <Show when={run().flick_off !== undefined} fallback={<div><dt>With no delay</dt><dd>{Math.round(run().aim_only)}%</dd></div>}><div><dt>First turn off</dt><dd>{run().flick_off.toFixed(1)}°</dd></div></Show>
-                          <div><dt>{run().flick_off !== undefined ? 'Shot off' : 'Off by'}</dt><dd>{run().off_deg > 0 ? `${run().off_deg.toFixed(1)}°` : 'never fired'}</dd></div>
+                          <div><dt>Each answer</dt><dd>{seconds(run().p50_ms)}</dd></div>
+                          <Show when={run().flick_off !== undefined}><div><dt>First turn off</dt><dd>{run().flick_off.toFixed(1)}°</dd></div></Show>
+                          <div><dt>Shot off</dt><dd>{run().off_deg > 0 ? `${run().off_deg.toFixed(1)}°` : 'never fired'}</dd></div>
                         </dl>
-                        <Show when={m.runs.length > 1}>
-                          <div class="ways" role="group" aria-label="What the model was given">
-                            <For each={m.runs}>
-                              {(r) => <button aria-pressed={r.url === pick()?.url} onClick={() => watchRun(m, r)}><span>{wayOf(r.input, tab() === "still")}</span><b>{Math.round(r.hits)}%</b></button>}
-                            </For>
-                          </div>
-                        </Show>
                         <Show when={!run().scored}><p>Gave no usable answer to {run().failed} of {tab() === 'range' ? 48 : 50} shots.</p></Show>
                         <Show when={run().note}><p>Note: {run().note}.</p></Show>
                       </div>
@@ -417,7 +414,7 @@ export default function App() {
               }}
             </For>
           </ol>
-          <Show when={method() !== 'coordinates'}>
+          <Show when={setting().answer === 'angles'}>
             <h2>To compare: robots</h2>
             <ul class="small">
               <For each={robots()}>

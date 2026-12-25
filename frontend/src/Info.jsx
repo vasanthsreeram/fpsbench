@@ -30,9 +30,9 @@ export function settingsOf(kind, result, input, robot) {
   const gets = robot ? 'No text, it is a robot' : input.startsWith('both') ? `Numbers and ${seen}` : input.startsWith('picture') ? seen : 'Numbers';
   return [
     ['Test', { aim: 'Moving targets', still: 'Targets stand still', range: 'Easy, one turn a shot' }[kind]],
-    ['Reaction time', kind === 'range' ? 'Its own answer time' : kind === 'still' ? 'No delay' : `${secs(result.react_ms ?? 1000)}, later is a miss`],
-    ['Gets', kind === 'range' && !robot && !input.startsWith('picture') ? `${gets}, with speed` : gets],
-    ['Answers in', input?.includes('coordinates') ? 'Columns and rows' : 'Degrees'],
+    ['Time', kind === 'range' ? 'As long as it takes' : kind === 'still' ? 'No delay' : `${secs(result.react_ms ?? 1000)}, later is a miss`],
+    ['Sees', kind === 'range' && !robot && !input.startsWith('picture') ? `${gets}, with speed` : gets],
+    ['Answers in', input?.includes('coordinates') ? 'Coordinates' : 'Angles'],
     ['Shots', result.calls],
     ['Seed', result.seed]
   ];
