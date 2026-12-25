@@ -288,7 +288,10 @@ priv fn range_bytes(run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Lib
 
 /// The same for the second version of the range.
 priv fn aim_bytes(dir: str, run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Libm } {
-    for i in 0..3u64 { if run == "robot-$i" { return .Some(aim_robot_again(i, 1, 50, dir == "still", 1000.0)) } }
+    for i in 0..3u64 { 
+        if run == "robot-$i" { return .Some(aim_robot_again(i, 1, 50, dir == "still", 1000.0)) }
+        if run == "robot-$i-half" && dir == "aim" { return .Some(aim_robot_again(i, 1, 50, false, 500.0)) }
+    }
     let .Some(v) = load_json("runs/$dir/$run/result.json") else { return .None }
     let .Some(all) = v.get_view("players") else { return .None }
     if all.len() == 0 { return .None }

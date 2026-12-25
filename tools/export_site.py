@@ -26,13 +26,13 @@ for r in board["aim"] + board["still"] + board["range"]:
 if only:
     # The names are paths in the repository, and a colon does not work on every computer.
     put("/board.json", json.dumps(board, indent=1).encode())
-    todo = [f"{k}/robot-{i}" for k in ("aim", "still", "range") for i in range(3)] + [f"{k}/{r['run']}" for k in ("aim", "still", "range") for r in board[k]]
+    todo = [f"{k}/robot-{i}" for k in ("aim", "still", "range") for i in range(3)] + [f"aim/robot-{i}-half" for i in range(3)] + [f"{k}/{r['run']}" for k in ("aim", "still", "range") for r in board[k]]
     def one(path):
         data = get("/api/" + path); json.loads(data); put("/" + path.replace(":", "-") + ".json", data)
     with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(one, todo))
     print(f"{len(board['aim'])} new range runs, {len(board['range'])} range runs"); sys.exit()
 put("/api/board", json.dumps(board, separators=(",", ":")).encode())
-games = [f"/api/{k}/robot-{i}" for k in ("aim", "still", "range") for i in range(3)] + [f"/api/{k}/{r["run"]}" for k in ("aim", "still") for r in board[k]] + [f"/api/range/{r['run']}" for r in board["range"]] + [f"/runs/{r}/replay.json" for r in board["replays"]]
+games = [f"/api/{k}/robot-{i}" for k in ("aim", "still", "range") for i in range(3)] + [f"/api/aim/robot-{i}-half" for i in range(3)] + [f"/api/{k}/{r["run"]}" for k in ("aim", "still") for r in board[k]] + [f"/api/range/{r['run']}" for r in board["range"]] + [f"/runs/{r}/replay.json" for r in board["replays"]]
 def game(path):
     data = get(path); json.loads(data); put(path, data)
 with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(game, games))

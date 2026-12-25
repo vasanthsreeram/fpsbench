@@ -34,12 +34,12 @@ h1 { font: 700 38px/1 var(--sign); letter-spacing: -0.01em; }
 .tabs [aria-pressed='true'] { color: var(--ink); border-color: var(--blue); }
 .about { padding: 14px 22px 12px; color: var(--soft); }
 
-.method { padding: 2px 22px 14px; }
-.method div { display: grid; grid-template-columns: 1fr 1fr; border: 2px solid var(--ink); }
-.method button { padding: 7px 10px 8px; font-size: 16px; font-weight: 600; text-align: center; }
-.method button:hover { background: var(--wall-dark); }
-.method [aria-pressed='true'], .method [aria-pressed='true']:hover { background: var(--ink); color: #fff; }
-.method p { min-height: 42px; margin-top: 8px; color: var(--soft); }
+.pick-kind { padding: 2px 22px 14px; }
+.pick-kind div { display: grid; grid-template-columns: 1fr 1fr; border: 2px solid var(--ink); }
+.pick-kind button { padding: 7px 10px 8px; font-size: 16px; font-weight: 600; text-align: center; }
+.pick-kind button:hover { background: var(--wall-dark); }
+.pick-kind [aria-pressed='true'], .pick-kind [aria-pressed='true']:hover { background: var(--ink); color: #fff; }
+.pick-kind p { min-height: 42px; margin-top: 8px; color: var(--soft); }
 
 .model { border-bottom: 1px solid var(--seam); }
 .model:first-child { border-top: 1px solid var(--seam); }
@@ -174,7 +174,7 @@ h3 b { font-weight: 600; color: #fff; }
   .feed { top: 10px; right: 10px; font-size: 13.500px; }
   .controls { justify-content: space-between; gap: 6px; }
   .set button { min-width: 32px; padding: 9px 7px; }
-  .row { padding-inline: 16px; } .head, .more, .about, .method { padding-inline: 16px; }
+  .row { padding-inline: 16px; } .head, .more, .about, .pick-kind { padding-inline: 16px; }
 }
 @media (max-width: 480px) {
   .shots h3 { flex-direction: column; line-height: 1.25; }
