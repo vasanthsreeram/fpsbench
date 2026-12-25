@@ -42,20 +42,70 @@
 
 .method figure { margin-top: 20px; }
 .method figcaption { margin-top: 8px; color: var(--soft); font-size: 15px; }
-.method svg { display: block; width: 100%; height: auto; }
-.method svg text { font: 500 15px Barlow, sans-serif; fill: var(--ink); }
-.method svg .strong { font-weight: 600; }
-.method svg .think { fill: var(--ink); }
-.method svg .wait { fill: var(--lit); }
-.method svg .late { fill: #7d8588; }
-.method svg .tick { stroke: var(--blue); stroke-width: 2; }
-.method svg .lane { stroke: var(--wall-dark); stroke-width: 34; }
-.method svg .move { stroke: var(--ink); stroke-width: 2; }
-.method svg .ink { fill: var(--ink); }
-.method svg .miss { stroke: var(--soft); stroke-width: 2; stroke-dasharray: 6 6; }
-.method svg .aim { stroke: var(--blue); stroke-width: 3; }
-.method svg .ghost { fill: var(--wall); stroke: var(--soft); stroke-width: 2; stroke-dasharray: 4 4; }
-.method svg .there { fill: var(--hit); stroke: var(--ink); stroke-width: 2; }
+
+/* The moving drawings (src/method). The scene of a shot looks like the range itself, with the same dark deck under it. */
+.method canvas { display: block; width: 100%; }
+.method h5 { margin-bottom: 6px; font: 600 17px/1.3 Barlow, sans-serif; }
+.m-play, .m-step { display: grid; flex: none; place-items: center; width: 42px; height: 42px; background: var(--ink); color: #fff; }
+.m-play:hover { background: var(--blue); }
+.m-play svg { width: 22px; height: 22px; fill: currentColor; }
+.m-scrub { position: relative; cursor: pointer; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.m-scrub:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+.m-line { position: absolute; inset: 0 100% 0 -100%; pointer-events: none; } /* On the left, so it never makes the page wider. */
+.m-line i { position: absolute; top: 0; bottom: 0; right: -2px; width: 4px; background: var(--ink); }
+.m-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 12px; }
+.m-plain { flex: 1; min-width: 150px; height: 42px; background: linear-gradient(var(--seam), var(--seam)) center / 100% 6px no-repeat; }
+.m-plain .m-line i { top: 9px; bottom: 9px; right: -4px; width: 8px; }
+.m-choice { display: flex; }
+.m-choice button { min-height: 42px; padding: 8px 10px; color: var(--soft); font-size: 15px; font-weight: 600; }
+.m-choice button:hover { color: var(--ink); }
+.m-choice [aria-pressed='true'] { color: var(--ink); box-shadow: inset 0 -3px var(--blue); }
+.method .m-note { margin-top: 8px; color: var(--soft); font-size: 15px; line-height: 1.45; }
+
+.m-scene { position: relative; overflow: hidden; background: #2a3035; }
+.m-scene canvas { height: 380px; }
+.method .m-order, .method .m-time, .method .m-stamp { position: absolute; margin: 0; pointer-events: none; font: 700 30px/1.05 var(--sign); white-space: nowrap; }
+.method .m-order { top: 14px; left: 14px; padding: 7px 15px 10px; background: var(--ink); color: #fff; }
+.m-order b { font-weight: 700; }
+.method .m-time { top: 14px; right: 14px; min-width: 76px; padding: 7px 12px 10px; background: var(--ink); color: #fff; text-align: center; }
+.method .m-stamp { bottom: 16px; left: 50%; padding: 6px 20px 9px; transform: translateX(-50%); background: #fff; color: var(--ink); font-size: 34px; }
+.method .m-stamp.hit { background: var(--hit); }
+.m-deck { padding: 14px 18px 12px; background: var(--ink); color: #fff; }
+.m-deck .m-scrub:focus-visible, .m-deck button:focus-visible { outline-color: var(--lit); }
+/* All texts lie on top of each other, so the deck keeps its height. */
+.m-says { display: grid; }
+.m-says p { grid-area: 1 / 1; margin: 0; visibility: hidden; color: #cfd5d8; font-size: 16px; line-height: 1.4; }
+.m-says .on { visibility: visible; }
+.m-says b { display: block; color: #fff; font: 700 26px/1.2 var(--sign); }
+.m-lane { height: 86px; margin-top: 12px; }
+.m-lane > span { position: absolute; top: 0; padding-left: 8px; color: #cfd5d8; font-size: 15px; line-height: 1.3; white-space: nowrap; }
+.m-lane > span b { display: block; color: #fff; }
+.m-bits { position: absolute; inset: 48px 0 8px; background: #262b2f; }
+.m-bits i, .m-bits em { position: absolute; top: 0; bottom: 0; }
+.m-bits em { top: -46px; width: 2px; margin-left: -1px; background: #59646b; }
+.m-deck .think { background: var(--lit); }
+.m-deck .wait { background: repeating-linear-gradient(135deg, #59646b 0 4px, #3a4247 4px 9px); }
+.m-deck .late { background: #e2725b; }
+.m-deck .m-line i { top: 42px; background: #fff; }
+.method .m-key { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 4px; color: #cfd5d8; font-size: 15px; }
+.m-key i { display: inline-block; width: 14px; height: 14px; margin-right: 7px; vertical-align: -2px; }
+.m-tools { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+.m-deck .m-play { background: #fff; color: var(--ink); }
+.m-deck .m-play:hover { background: var(--lit); }
+.m-step { background: #30363b; }
+.m-step:hover { background: #434b51; }
+.m-step svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.5; }
+.m-deck .m-choice { margin-left: auto; }
+.m-deck .m-choice button { color: #aeb6ba; }
+.m-deck .m-choice button:hover, .m-deck .m-choice [aria-pressed='true'] { color: #fff; }
+.m-deck .m-choice [aria-pressed='true'] { box-shadow: inset 0 -3px var(--lit); }
+
+.m-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.method .m-out { display: flex; gap: 6px; margin-top: 6px; }
+.m-out span { flex: 1; padding: 4px 10px 5px; background: var(--wall-dark); color: transparent; font-weight: 600; }
+.m-out .on { background: var(--ink); color: #fff; }
+.method .m-over > * { padding-bottom: 4px; border-bottom: 0; }
+.m-over + tr td { padding: 0 0 10px; }
 
 @media (max-width: 860px) {
   .app.reading { flex-direction: column; justify-content: flex-start; min-height: 100vh; }
@@ -75,4 +125,12 @@
   .method th, .method td { padding-right: 10px; }
   .robots thead .num { width: 68px; }
   .robots .big { font-size: 28px; }
+  .m-scene canvas { height: 270px; }
+  .method .m-order, .method .m-time { top: 10px; padding: 5px 11px 8px; font-size: 24px; }
+  .method .m-order { left: 10px; }
+  .method .m-time { right: 10px; min-width: 62px; }
+  .m-deck { padding-inline: 14px; }
+  .m-lane > span { padding-left: 5px; }
+  .m-pair { gap: 10px; }
+  .m-wide { grid-template-columns: minmax(0, 1fr); gap: 20px; }
 }
