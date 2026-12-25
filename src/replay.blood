@@ -125,8 +125,7 @@ priv fn Replay.analytics(r: Replay, a: AgentState) -> str {
     "$who,$score,\"mean_latency_ms\":${num(round_to(mean, 1000.0))},\"p50_latency_ms\":${num(round_to(p50, 1000.0))},\"p95_latency_ms\":${num(round_to(p95, 1000.0))},\"intent_counts\":{${std.text.join(counts, ",")}}}"
 }
 
-/// Replaces the file in one step, so a viewer never reads half of it.
-pub fn Replay.write(r: Replay, sim: Simulation, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Replay.whole(r: Replay, sim: Simulation) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(r.frames.len() + r.shots.len() + r.kills.len() + 32768)
     out.push_str("{\"version\":1,\"title\":\"TACTICAL AI ARENA\",\"tick_rate\":${r.tick_rate},\"duration\":${num(sim.time)}${r.head}")
     out.push_bytes(r.frames)
@@ -136,7 +135,12 @@ pub fn Replay.write(r: Replay, sim: Simulation, path: str) needs { std.sys.Fs } 
     out.push_bytes(r.kills)
     let rows: Vec<str> = [r.analytics(a) for a in sim.agents]
     out.push_str("],\"analytics\":[${std.text.join(rows, ",")}]${r.extra}}")
+    out
+}
+
+/// Replaces the file in one step, so a viewer never reads half of it.
+pub fn Replay.write(r: Replay, sim: Simulation, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tmp = "$path.tmp"
-    save(tmp, out)?
+    save(tmp, r.whole(sim))?
     std.sys.Fs.rename(tmp, path)?
 }

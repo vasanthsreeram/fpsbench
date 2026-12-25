@@ -405,7 +405,7 @@ pub fn Simulation.first_hit(s: Simulation, shooter: u64, eye: Vec3, dir: Vec3, w
     best
 }
 
-priv fn Simulation.damage(mut s: Simulation, shooter: u64, hit: Hit, weapon: WeaponKind) -> Option<KillEvent> {
+pub fn Simulation.damage(mut s: Simulation, shooter: u64, hit: Hit, weapon: WeaponKind) -> Option<KillEvent> {
     let spec = weapon.spec()
     let dmg = if hit.headshot { spec.headshot_damage } else { spec.body_damage }
     if hit.dist > spec.range_falloff_start { dmg *= spec.range_falloff_mult }

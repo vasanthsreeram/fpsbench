@@ -8,10 +8,13 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@fontsource/barlow": "^5.3.1",
+    "@fontsource/barlow-condensed": "^5.3.1",
     "solid-js": "^1.9.5",
     "three": "^0.170.0"
   },
   "devDependencies": {
+    "playwright-core": "^1.66.1",
     "vite": "^6.2.0",
     "vite-plugin-solid": "^2.11.2"
   }

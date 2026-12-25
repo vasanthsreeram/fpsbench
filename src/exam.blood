@@ -73,7 +73,8 @@ priv fn service_ms(v: std.json.Value) -> Option<f64> {
     let .Some(h) = v.get_view("headers") else { return .None }
     if text_at(h, "openai-processing-ms") is .Some(t) { return (try std.num.parse_f64(t)).ok() }
     if text_at(h, "Server-Timing") is .Some(t) && t.contains("dur=") {
-        let after = t.split("dur=")[1].split(",")[0].trim().clone()
+        let parts = t.split(if t.contains("cfWorker;dur=") { "cfWorker;dur=" } else { "dur=" })
+        let after = parts[1].split(",")[0].trim().clone()
         return (try std.num.parse_f64(after)).ok()
     }
     .None

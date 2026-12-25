@@ -1,0 +1,297 @@
+namespace fpsbench
+
+// `fpsbench site`: a local website to watch every saved run and compare the models. It reads `runs/` each time
+// somebody opens it, so a new run shows up by itself.
+
+const SITE_HELP: str = """
+    fpsbench site - a local website with all saved results and matches
+
+    USAGE:
+      fpsbench site [--host 127.0.0.1] [--port 8790] [--allow IP,IP,...]
+
+    Run it from the project folder. With --allow only these addresses, and this computer, get in.
+
+    """
+
+const SITE_WORKERS: u64 = 24
+/// A video is sent in pieces of this size, so a paused one doesn't hold a worker.
+const PIECE: u64 = 2097152
+
+priv struct SiteConfig { host: str = "127.0.0.1", port: u16 = 8790, allow: Vec<str> = [] }
+
+priv struct Request { path: str, query: str, range: Option<str>, head: bool }
+
+priv fn SiteConfig.parse(args: Vec<str>) -> SiteConfig fails { UsageError } {
+    let c = SiteConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let key = args[i].clone()
+        if i + 1 >= args.len() { fail UsageError { why: "missing value for $key" } }
+        let v = args[i + 1].clone()
+        match key {
+            "--host" => c.host = v,
+            "--port" => c.port = whole(key, v, 65535)?.to_u16(),
+            "--allow" => c.allow = v.split(","),
+            _ => fail UsageError { why: "unknown option: $key" },
+        }
+        i += 2
+    }
+    c
+}
+
+pub fn site_main(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, Libm } {
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        let _ = try std.sys.Stdio.write_out(SITE_HELP)
+        return 0
+    }
+    let cfg = try { SiteConfig.parse(args)? } catch {
+        UsageError { why } => {
+            std.sys.Stdio.eprintln("error: $why")
+            return 2
+        },
+    }
+    try {
+        serve_site(cfg)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("fatal: $path $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fatal: --host has to be an address such as 127.0.0.1")
+            1
+        },
+    }
+}
+
+priv fn serve_site(cfg: SiteConfig) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, Libm } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)?
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let listeners: Vec<std.os.Fd> = Vec.new_linear()
+    listeners.push_linear(move fd)
+    let clients: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    let _ = try std.sys.Stdio.write_out("fpsbench site on http://${cfg.host}:${cfg.port}\n")
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..SITE_WORKERS { workers.push_linear(fork { site_worker(cfg, clients) }) }
+        accept_all(listeners, clients)
+        std.sync.Channel.close(clients)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+    listeners.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn site_worker(cfg: SiteConfig, clients: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Libm } {
+    while true {
+        let fd = clients.recv() catch { _ => return }
+        if may_enter(cfg, fd) { let _ = try site_answer(fd) } else { let _ = try site_send(fd, "403 Forbidden", "text/plain", "no-store", "This device is not on the list.") }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn may_enter(cfg: SiteConfig, fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    if cfg.allow.is_empty() { return true }
+    let ip = std.os.peer_addr(fd) catch { _ => return false }
+    let who = "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
+    who == "127.0.0.1" || who == cfg.host || cfg.allow.any({ a => a == who })
+}
+
+priv fn read_request(fd: std.os.Fd) -> Option<Request> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = std.bytes.Bytes.new()
+    let until = std.perf.now_ns() + 3000000000
+    let text = ""
+    while !text.contains("\r\n\r\n") {
+        if rx.len() > 16384 || std.perf.now_ns() > until { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            std.sys.IoError { kind, .. } if kind is std.sys.IoKind.WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            _ => ?,
+        }
+        if n == 0 { return .None }
+        text = std.text.from_utf8_lossy(rx)
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 || !(words[0] is "GET" | "HEAD") { return .None }
+    let parts = words[1].splitn("?", 2)
+    let range: Option<str> = .None
+    for l in lines { if std.text.ascii_lower_str(l).starts_with("range:") { range = .Some(l[6..].trim()) } }
+    .Some(Request { path: parts[0].clone(), query: if parts.len() > 1 { parts[1].clone() } else { "" }, range, head: words[0] == "HEAD" })
+}
+
+priv fn site_send(fd: std.os.Fd, status: str, kind: str, cache: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Type: $kind\r\nCache-Control: $cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(fd, body)?
+}
+
+/// The kind of a file that a browser may have, or none.
+priv fn kind_of(path: str) -> Option<str> {
+    let kinds: [(str, str); 9] = [(".json", "application/json"), (".mp4", "video/mp4"), (".jpg", "image/jpeg"), (".png", "image/png"), (".js", "text/javascript"), (".css", "text/css"), (".glb", "model/gltf-binary"), (".woff2", "font/woff2"), (".html", "text/html; charset=utf-8")]
+    for k in kinds { if path.ends_with(k.0) { return .Some(k.1.clone()) } }
+    .None
+}
+
+/// Where a file for the browser is on disk. Only these folders, and nothing hidden.
+priv fn file_for(path: str) -> Option<str> {
+    if path.contains("..") || path.contains("//") || path.contains("/.") || path.contains("/_") || path.contains("%") { return .None }
+    if path.starts_with("/app/") { return .Some("web-dist$path") }
+    for dir in ["/assets/", "/runs/"] { if path.starts_with(dir) { return .Some(path[1..].clone()) } }
+    .None
+}
+
+priv fn site_answer(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, Libm } fails { std.sys.IoError } {
+    let .Some(q) = read_request(fd)? else { return }
+    let json = "application/json"
+    if q.path == "/" { return send_whole(fd, q, "web-dist/index.html", "text/html; charset=utf-8")? }
+    if q.path == "/api/board" { return site_send(fd, "200 OK", json, "no-store", board())? }
+    if one_of(q.path, "/api/still/") is .Some(run) && aim_bytes("still", run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
+    if one_of(q.path, "/api/aim/") is .Some(run) && aim_bytes("aim", run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
+    if one_of(q.path, "/api/range/") is .Some(run) && range_bytes(run) is .Some(body) { return site_send(fd, "200 OK", json, "no-store", body)? }
+    if file_for(q.path) is .Some(file) && kind_of(file) is .Some(kind) { return send_whole(fd, q, file, kind)? }
+    site_send(fd, "404 Not Found", "text/plain", "no-store", "Not found")?
+}
+
+/// The run in a path such as `/range/NAME`: a plain folder name.
+priv fn one_of(path: str, before: str) -> Option<str> {
+    if !path.starts_with(before) { return .None }
+    let name = path[before.len()..].clone()
+    if name.is_empty() || name.starts_with(".") || name.starts_with("_") || name.contains("/") || name.contains("%") { .None } else { .Some(name) }
+}
+
+/// Sends a file, or the piece of it that a video player asks for.
+priv fn send_whole(fd: std.os.Fd, q: Request, path: str, kind: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let there = std.sys.Fs.stat(path) catch { _ => return site_send(fd, "404 Not Found", "text/plain", "no-store", "Not found")? }
+    if there.kind != .File { return site_send(fd, "404 Not Found", "text/plain", "no-store", "Not found")? }
+    let size = there.len
+    let file = std.sys.Fs.open(path, .Read)?
+    let sent = try send_pieces(fd, file, q, size, kind, if path.starts_with("web-dist/app/") { "max-age=31536000, immutable" } else { "no-cache" })
+    let _ = try std.sys.Fs.close(move file)
+    if sent is .Err(e) { fail e.clone() }
+}
+
+priv fn send_pieces(fd: std.os.Fd, file: std.os.Fd, q: Request, size: u64, kind: str, cache: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let from: u64 = 0
+    let to = size
+    let status = "200 OK"
+    let extra = ""
+    if q.range is .Some(r) && size > 0 {
+        let asked = byte_range(r, size)
+        if asked is .Some(span) {
+            from = span.0
+            to = std.num.min(span.1, from + PIECE)
+            status = "206 Partial Content"
+            extra = "Content-Range: bytes $from-${to - 1}/$size\r\n"
+        } else {
+            std.sys.Net.send(fd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            return
+        }
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Type: $kind\r\nCache-Control: $cache\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\n${extra}Content-Length: ${to - from}\r\nConnection: close\r\n\r\n")?
+    if q.head { return }
+    while from < to {
+        let part = std.sys.Fs.read_exact_at(file, from, std.num.min(to - from, 262144))?
+        std.sys.Net.send(fd, part)?
+        from += part.len()
+    }
+}
+
+/// `bytes=5-9` as a start and the place after the end.
+priv fn byte_range(r: str, size: u64) -> Option<(u64, u64)> {
+    if !r.starts_with("bytes=") || r.contains(",") { return .None }
+    let spans = r[6..].clone()
+    let ends = spans.split("-")
+    if ends.len() != 2 { return .None }
+    let last = (try std.num.parse_u64(ends[1])).ok()
+    if ends[0].is_empty() {
+        let n = last ?? 0
+        if n == 0 { return .None }
+        return .Some((size - std.num.min(n, size), size))
+    }
+    let start = std.num.parse_u64(ends[0]) ?? size
+    let end = std.num.min(last ?? (size - 1), size - 1)
+    if start >= size || end < start { .None } else { .Some((start, end + 1)) }
+}
+
+// The saved files
+
+priv fn folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { _ => return [] }
+    let out: Vec<str> = []
+    for e in all { if e.kind == .Dir && !e.name.starts_with("_") && !e.name.starts_with(".") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn load_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn load_lines(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let out: Vec<std.json.Value> = []
+    for l in raw.lines() {
+        let v = std.json.Value.parse(l) catch { _ => continue }
+        out.push(v)
+    }
+    out
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Every folder below `runs/` with a replay in it, three levels deep.
+priv fn find_replays() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for a in folders("runs") {
+        if is_there("runs/$a/replay.json") { out.push(a.clone()) }
+        for b in folders("runs/$a") {
+            if is_there("runs/$a/$b/replay.json") { out.push("$a/$b") }
+            for c in folders("runs/$a/$b") { if is_there("runs/$a/$b/$c/replay.json") { out.push("$a/$b/$c") } }
+        }
+    }
+    out
+}
+
+/// The results of every run in a folder, with its name and note.
+priv fn results_in(dir: str) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for run in folders(dir) {
+        let .Some(v) = load_json("$dir/$run/result.json") else { continue }
+        let note = (std.sys.Fs.read_text("$dir/$run/note.txt") ?? "").trim()
+        rows.push("{\"run\":${quoted(run)},\"note\":${quoted(note)},\"result\":${std.json.Value.encode(v)}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// All that the page needs to know before somebody picks a run to watch.
+priv fn board() -> str needs { std.sys.Fs } {
+    let replays: Vec<str> = [quoted(r) for r in find_replays() if !r.starts_with("range") && !r.starts_with("aim") && !r.starts_with("still")]
+    "{\"aim\":${results_in("runs/aim")},\"still\":${results_in("runs/still")},\"range\":${results_in("runs/range")},\"live\":${results_in("runs/live")},\"replays\":[${std.text.join(replays, ",")}]}"
+}
+
+/// A range run for the viewer. It is played again from the saved clicks, so no replay has to be stored.
+priv fn range_bytes(run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Libm } {
+    for i in 0..3u64 { if run == "robot-$i" { return .Some(robot_again(i, 1, 48)) } }
+    let .Some(v) = load_json("runs/range/$run/result.json") else { return .None }
+    let .Some(all) = v.get_view("players") else { return .None }
+    if all.len() == 0 { return .None }
+    let .Some(p) = all.at_view(all.len() - 1) else { return .None }
+    .Some(range_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 48, load_lines("runs/range/$run/clicks.jsonl")))
+}
+
+/// The same for the second version of the range.
+priv fn aim_bytes(dir: str, run: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Libm } {
+    for i in 0..3u64 { if run == "robot-$i" { return .Some(aim_robot_again(i, 1, 50, dir == "still", 1000.0)) } }
+    let .Some(v) = load_json("runs/$dir/$run/result.json") else { return .None }
+    let .Some(all) = v.get_view("players") else { return .None }
+    if all.len() == 0 { return .None }
+    let .Some(p) = all.at_view(all.len() - 1) else { return .None }
+    .Some(aim_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 50, dir == "still", load_lines("runs/$dir/$run/clicks.jsonl")))
+}

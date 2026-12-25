@@ -1,7 +1,7 @@
 namespace fpsbench
 
 @derive(Eq)
-pub enum Mode { Match, Bench, ProbeVision, Exam, Range }
+pub enum Mode { Match, Bench, ProbeVision, Exam, Range, Aim }
 
 pub struct Config {
     pub mode: Mode = .Match
@@ -48,6 +48,13 @@ pub struct Config {
     pub parallel: u64 = 4
     /// Keep the good answers of the last run in the output folder and ask only the others.
     pub resume: bool = false
+    pub plain: bool = false
+    pub pause_ms: u64 = 0
+    pub pictures: str = ""
+    pub slots: str = ""
+    pub react_ms: u64 = 1000
+    pub still: bool = false
+    pub coords: bool = false
     /// Whether --model and --kh-item were on the command line.
     pub model_given: bool = false
     pub kh_given: bool = false
@@ -62,6 +69,7 @@ pub const HELP: str = """
     USAGE:
       fpsbench [match|range|exam|bench|probe-vision] [OPTIONS]
       fpsbench film REPLAY.json --out-file VIDEO.mp4        (more with: fpsbench film --help)
+      fpsbench site                                         a local website with all results (more with: fpsbench site --help)
 
     OPTIONS:
       --duration <secs>        Match duration in seconds (default: 300)
@@ -100,6 +108,13 @@ pub const HELP: str = """
       --quiz <dir>             Where exam mode keeps its quiz, to give every model the same one
       --provider <kind>        How the model is asked in exam and range mode: openai | gemini | systemone
       --input <kind>           What the model sees in exam and range mode: text | picture | both (default: text)
+      --plain                  Range mode asks only how far to turn to face the target, without a word about timing
+      --pictures <folder>      Range mode shows these pictures, CALL-0.jpg and CALL-1.jpg, in place of its own simple ones
+      --react <ms>             Aim mode: every turn and shot happens this long after the look (default: 1000)
+      --coords                 Aim mode with pictures: the model names a place on the picture, not an angle
+      --still                  Aim mode: the targets don't move, and no answer is too late
+      --slots <url>            Aim mode asks here for a free slot before each call, outside the measured time
+      --pause-ms <n>           Range mode waits this long before each call, outside the measured time
       --resume                 Exam and range mode keep earlier good answers in --out-dir and ask only the rest
       --parallel <n>           Questions at once in exam and range mode (default: 4)
       --steps <n>              Closed-loop steps in probe-vision mode (default: 6)
@@ -143,6 +158,10 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
             "range" => {
                 c.mode = .Range
                 i = 1
+            }
+            "aim" => {
+                c.mode = .Aim
+                i = 1
             },
             _ => {},
         }
@@ -162,11 +181,14 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
             "--broadcast" => c.broadcast = true,
             "--replay" => c.replay = true,
             "--resume" => c.resume = true,
+            "--plain" => c.plain = true,
+            "--still" => c.still = true,
+            "--coords" => c.coords = true,
             "--no-record" => c.no_record = true,
             _ => flag = false,
         }
         if flag { continue }
-        let known: Vec<str> = ["--duration", "--agents", "--tick-rate", "--width", "--height", "--record-fps", "--out-dir", "--seed", "--controller", "--model", "--s2-model", "--s2-models", "--s2-interval", "--s2-cooldown", "--memory-frames", "--pace", "--kh-item", "--endpoint", "--vision-endpoints", "--vision-models", "--vision-interval", "--stream-port", "--weapon", "--preset", "--frames", "--steps", "--questions", "--calls", "--quiz", "--provider", "--input", "--parallel"]
+        let known: Vec<str> = ["--duration", "--agents", "--tick-rate", "--width", "--height", "--record-fps", "--out-dir", "--seed", "--controller", "--model", "--s2-model", "--s2-models", "--s2-interval", "--s2-cooldown", "--memory-frames", "--pace", "--kh-item", "--endpoint", "--vision-endpoints", "--vision-models", "--vision-interval", "--stream-port", "--weapon", "--preset", "--frames", "--steps", "--questions", "--calls", "--quiz", "--provider", "--input", "--parallel", "--pause-ms", "--pictures", "--slots", "--react"]
         if !known.contains(key) { fail UsageError { why: "unknown argument: $key" } }
         if i >= args.len() { fail UsageError { why: "missing value for $key" } }
         let v = args[i].clone()
@@ -199,6 +221,10 @@ pub fn Config.parse(args: Vec<str>) -> Config fails { UsageError } {
             "--calls" => c.calls = std.num.clamp(whole(key, v, 400)?, 4, 400),
             "--quiz" => c.quiz_dir = v,
             "--parallel" => c.parallel = std.num.clamp(whole(key, v, 64)?, 1, 64),
+            "--pictures" => c.pictures = v,
+            "--slots" => c.slots = v,
+            "--react" => c.react_ms = std.num.clamp(whole(key, v, 2000)?, 100, 2000),
+            "--pause-ms" => c.pause_ms = std.num.clamp(whole(key, v, 60000)?, 0, 60000),
             "--provider" => {
                 if !(v is "openai" | "gemini" | "systemone") { fail UsageError { why: "invalid --provider: $v" } }
                 c.provider = v

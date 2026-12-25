@@ -5,6 +5,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         // A model program or a browser that hangs up early must not end the match.
         std.sys.Process.ignore_sigpipe()
         if std.os.args().len() > 0 && std.os.args()[0] == "film" { return film_main(std.os.args()) }
+        if std.os.args().len() > 0 && std.os.args()[0] == "site" { provide { std.os.Libc } { return site_main(std.os.args()) } }
         let cfg = try { Config.parse(std.os.args())? } catch {
             UsageError { why } => {
                 std.sys.Stdio.eprintln("error: $why")
@@ -14,7 +15,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         }
         try {
             if cfg.help { std.sys.Stdio.write_out(HELP)? } else {
-                match cfg.mode { .Match => run_match(cfg)?, .Bench => run_bench(cfg)?, .ProbeVision => run_probe(cfg)?, .Exam => run_exam(cfg)?, .Range => run_range(cfg)? }
+                match cfg.mode { .Match => run_match(cfg)?, .Bench => run_bench(cfg)?, .ProbeVision => run_probe(cfg)?, .Exam => run_exam(cfg)?, .Range => run_range(cfg)?, .Aim => run_aim(cfg)? }
             }
             0
         } catch { e => {

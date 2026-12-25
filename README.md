@@ -34,6 +34,8 @@ Add `--resume` to ask only the questions that failed last time.
 `--kh-item ID` sends the request through Keyholder, so no key is ever in a file or on a command line.
 `tools/kh_relay.py` does that for a computer without Keyholder.
 
+How the range works, what models see and its known weak points: [docs/range.md](docs/range.md).
+
 The range takes the same options:
 
     ./build/fpsbench range --calls 48 --seed 1 --provider openai --endpoint URL --model gpt-6-luna --out-dir runs/range/luna-text
@@ -56,13 +58,15 @@ For live matches, `scripts/intent_bridge.py` turns a model's answers into plans 
 - What "best" means depends on how the bots and the reference player behave. It is the right answer
   for this arena, not for every shooter.
 
-## Watch a match
+## See the results
 
     (cd frontend && npm ci && npm run build)
-    python3 web/server.py                                  then open http://127.0.0.1:8765
+    ./build/fpsbench site                                  then open http://127.0.0.1:8790
 
-It lists every match under `runs/` that was played with `--replay`. `--stream-port 8080` shows a running match in
-the browser, and `--broadcast` records 1080p.
+A local website, served by Blood: pick a model and it plays in the 3D arena right away, on the range or in a
+match. Each shot can be clicked. Range runs are played again from the saved clicks, so they need no replay file
+(add `--replay` if you want one for `film`). Matches need `--replay`. New runs show up by themselves. For other
+devices, use `--host ADDRESS --allow IP,IP`. While a match runs, `--stream-port 8080` shows it in the browser.
 
 ## Make a video
 
@@ -88,7 +92,7 @@ Against the Rust version, on the same MacBook (M5), the middle of five runs:
 
 ## Checks
 
-    blood test                                             17 tests
+    blood test                                             20 tests
     tools/compare.py RUST_BINARY BLOOD_BINARY              112 matches against the original in Rust
     tools/compare_models.py RUST_BINARY BLOOD_BINARY       what models are asked, against the original
 

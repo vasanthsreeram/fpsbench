@@ -14,7 +14,7 @@ const FALLBACK = [[48, 128, 255], [245, 158, 11], [34, 197, 94], [239, 68, 68], 
 const colorOf = (op, i) => op?.color || FALLBACK[i % FALLBACK.length];
 
 /** The operator's own color, for the page. */
-export const cssColor = (op, i) => `rgb(${colorOf(op, i).join(' ')})`;
+export const cssColor = (op, i) => `rgb(${(colorOf(op, i) || [200, 200, 200]).join(' ')})`;
 
 const { lerp, clamp } = THREE.MathUtils;
 const settle = (rate, dt) => 1 - Math.exp(-rate * dt);
@@ -89,6 +89,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     playing: true,
     speed: 1,
     killSlowMo: true,
+    zoom: 1,
     time: 0,
     camMode: 'orbit',
     selected: 0,
@@ -311,7 +312,8 @@ export function createArenaEngine(canvas, container, callbacks) {
 
     if (st.camMode === 'pov') {
       // As wide as the pictures the models get: 96 degrees across.
-      lens(clamp((2 * Math.atan(Math.tan((48 * Math.PI) / 180) / camera.aspect) * 180) / Math.PI, 40, 88), 0.02);
+      const wide = clamp((2 * Math.atan(Math.tan((48 * Math.PI) / 180) / camera.aspect) * 180) / Math.PI, 40, 88);
+      lens((2 * Math.atan(Math.tan((wide * Math.PI) / 360) / st.zoom) * 180) / Math.PI, 0.02);
       const down = a.dead >= 0 ? clamp(a.dead / 0.5, 0, 1) ** 2 : 0;
       const eye = lerp(lerp(1.6, 1.14, o.crouch), 0.22, down);
       camera.position.set(pos.x, pos.y + eye, pos.z);
@@ -319,7 +321,7 @@ export function createArenaEngine(canvas, container, callbacks) {
       if (down) camera.rotateZ(down * 1.1);
       else {
         const v = viewOf(id);
-        v.group.visible = true;
+        v.group.visible = st.zoom < 1.5; // Through a sight there is no gun in the way.
         v.update(a.weapon, { speed: a.speed, reloading: a.reloading, time: st.time }, dt * (st.playing ? st.speed : 0));
       }
       return;
@@ -542,6 +544,7 @@ export function createArenaEngine(canvas, container, callbacks) {
     },
     setPlaying(v) { st.playing = v; },
     setSpeed(v) { st.speed = v; },
+    setZoom(v) { st.zoom = v; },
     setKillSlowMo(v) { st.killSlowMo = v; },
     setCameraMode,
     setSelectedAgent(id) { st.selected = id; },

@@ -1,0 +1,30 @@
+namespace fpsbench
+
+test "the site only hands out its own files" {
+    assert file_for("/runs/range/a/replay.json") == .Some("runs/range/a/replay.json")
+    for bad in ["/runs/../.env", "/runs/_laptop-scratch/x.json", "/src/main.blood", "/runs/.hidden.json", "/runs/%2e%2e/x.json", "/keyholder.app.json"] { assert file_for(bad).is_none() }
+    assert kind_of("runs/a/log.txt").is_none()
+    assert one_of("/range/../x", "/range/").is_none()
+    assert one_of("/range/gemini2-text", "/range/") == .Some("gemini2-text")
+}
+
+test "video players get the piece they ask for" {
+    assert byte_range("bytes=0-", 100) == .Some((0, 100))
+    assert byte_range("bytes=10-19", 100) == .Some((10, 20))
+    assert byte_range("bytes=-5", 100) == .Some((95, 100))
+    assert byte_range("bytes=90-500", 100) == .Some((90, 100))
+    assert byte_range("bytes=100-", 100).is_none()
+    assert byte_range("bytes=9-3", 100).is_none()
+}
+
+test "a run played again from its clicks has every call and the model's name" {
+    provide { Libm } {
+        let lines: Vec<std.json.Value> = []
+        let text = std.text.from_utf8_lossy(range_again("some-model", 1, 8, lines))
+        let v = std.json.Value.parse(text)?
+        let .Some(calls) = v.get_view("calls") else { fail std.NotFound {} }
+        assert calls.len() == 8
+        assert text.contains("some-model")
+        assert !text.contains("\"hit\":true")
+    }
+}

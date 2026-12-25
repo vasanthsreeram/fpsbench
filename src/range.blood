@@ -182,7 +182,8 @@ priv fn play_calls(calls: Vec<Call>, clicks: Vec<Click>, mut replay: Replay) -> 
                 shot.hit = .Some(k.victim - 1)
                 shot.right = k.victim - 1 == c.target
             }
-            if t == SETTLE && !late {
+            // The aim counts even when the answer comes too late for a shot.
+            if t == SETTLE && click.error.is_empty() {
                 let dir = forward_from_angles(to_radians(click.turn), to_radians(click.height))
                 shot.right_at_once = sim.first_hit(0, sim.agents[0].eye(), dir, 60.0) is .Some(h) && h.victim - 1 == c.target
             }
@@ -239,8 +240,9 @@ priv fn range_option(p: Provider, name: str, text: str) -> str {
     if p == .OpenAi { "{\"value\":\"$name\",\"description\":\"$text\"}" } else { "\"$name\":\"$text\"" }
 }
 
-priv fn range_body(p: Provider, model: str, text: str, called: str, pictures: Vec<str>) -> str {
-    let ask_turn = "How far must I turn so that my click hits the $called target when it counts?"
+priv fn range_body(p: Provider, model: str, text: str, called: str, plain: bool, pictures: Vec<str>) -> str {
+    // Some models that aim well get lost in the first wording, so there is a plain one too.
+    let ask_turn = if plain { "How far must I turn to face the $called target?" } else { "How far must I turn so that my click hits the $called target when it counts?" }
     let ask_height = "How far up or down must I aim to hit the $called target?"
     let turns: Vec<str> = []
     let heights: Vec<str> = []
@@ -290,11 +292,15 @@ priv fn read_click(a: Answer) -> Click {
     out
 }
 
-priv fn ask_click(q: Ask) -> Click needs { std.sys.Process, std.sys.Clock } {
+/// The pause keeps a paid service's calls per minute down. It comes before the clock starts, so it never counts as thinking.
+priv fn ask_click(q: Ask, pause_ms: u64) -> Click needs { std.sys.Process, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(pause_ms.to_i64()))
     let r = read_click(q.send())
     for _ in 0..2 {
         // Asking again after a refusal would only cost more questions.
         if r.error.is_empty() || r.error == REFUSED { break }
+        // tools/budget_relay.py has shut: it gives every later call the same answer.
+        if r.error.contains("\"error\": \"stopped: ") || r.error.contains("\"error\": \"refused: ") { break }
         std.sys.Clock.sleep(std.time.millis(2000))
         r = read_click(q.send())
     }
@@ -313,28 +319,32 @@ priv fn robot(c: Call, delay_ms: f64, leads: bool) -> Click needs { Libm } {
     Click { turn: whole_degree(yaw, -TURN_MAX, TURN_MAX), height: whole_degree(pitch, LOW, HIGH), ms: delay_ms }
 }
 
-priv fn range_asks(cfg: Config, calls: Vec<Call>, delay: f32) -> Vec<Ask> needs { Libm } {
+priv fn range_asks(cfg: Config, calls: Vec<Call>, delay: f32) -> Vec<Ask> needs { std.sys.Fs, Libm } fails { std.sys.IoError } {
     let provider: Provider = match cfg.provider { "gemini" => .Gemini, "systemone" => .SystemOne, _ => .OpenAi }
     let sim = range_sim()
     let renderer = Renderer.new(sim.map)
     let canvas = Canvas.new(1024, 576)
     let out: Vec<Ask> = []
-    for c in calls {
+    for n in 0..calls.len() {
+        let c = calls[n].clone()
         let pictures: Vec<str> = []
         let now = c.clone()
-        if cfg.input != "text" {
+        if cfg.input != "text" && !cfg.pictures.is_empty() {
+            now = at_look(c)
+            for k in 0..2u64 { pictures.push(picture_url(std.sys.Fs.read(std.path.join(cfg.pictures, "$n-$k.jpg"))?)) }
+        } else if cfg.input != "text" {
             stand_up(mut sim, now)
             for t in 1..SETTLE + 1 {
                 for r in mut now.runners { r.advance(sim.dt) }
                 if t != SETTLE - 12 && t != SETTLE { continue }
                 place(mut sim, now)
                 renderer.draw(sim, 0, mut canvas, .None, "")
-                pictures.push(picture_url(canvas.jpeg(85)))
+                pictures.push(picture_url(canvas.jpeg(65)))
             }
         } else { now = at_look(c) }
         out.push(Ask {
             agent: 0, endpoint: cfg.endpoint.clone(), kh_item: if cfg.kh_given { .Some(cfg.kh_item.clone()) } else { .None }, purpose: "fpsbench practice range", timeout_secs: 900,
-            body: range_body(provider, cfg.model, range_text(now, delay, cfg.input != "picture"), std.text.ascii_lower_str(TARGETS[c.target].name), pictures)
+            body: range_body(provider, cfg.model, range_text(now, delay, cfg.input != "picture"), std.text.ascii_lower_str(TARGETS[c.target].name), cfg.plain, pictures)
         })
     }
     out
@@ -357,13 +367,35 @@ priv fn range_replay(player: str, seed: u64) -> Replay {
     Replay.new(sim, [player.clone(), "target", "target", "target"], RANGE_RATE / 2, seed, true)
 }
 
+/// The players without a model: how long each takes, and whether it aims ahead.
+const ROBOTS: [(str, f64, bool); 3] = [("perfect aim, no delay", 0.0, true), ("250 ms, aims ahead", 250.0, true), ("250 ms, aims at where it was", 250.0, false)]
+
+/// A saved run played again from its clicks, for the viewer.
+pub fn range_again(player: str, seed: u64, count: u64, lines: Vec<std.json.Value>) -> std.bytes.Bytes needs { Libm } {
+    let clicks: Vec<Click> = [Click { error: "no answer" } for _ in 0..count]
+    for v in lines {
+        let id = whole_at(v, "id") ?? count
+        if id < count { clicks[id] = Click { turn: number_at(v, "turn") ?? 0.0, height: number_at(v, "height") ?? 0.0, ms: (number_at(v, "ms") ?? 0.0).to_f64(), error: text_at(v, "error") ?? "" } }
+    }
+    let replay = range_replay(player, seed)
+    let (_, end) = play_calls(make_calls(seed, count), clicks, mut replay)
+    replay.whole(end)
+}
+
+pub fn robot_again(which: u64, seed: u64, count: u64) -> std.bytes.Bytes needs { Libm } {
+    let (name, ms, leads) = ROBOTS[which]
+    let calls = make_calls(seed, count)
+    let replay = range_replay(name, seed)
+    let (_, end) = play_calls(calls, [robot(c, ms, leads) for c in calls], mut replay)
+    replay.whole(end)
+}
+
 pub fn run_range(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Libm } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(cfg.out_dir)?
     let calls = make_calls(cfg.seed, cfg.calls)
     std.sys.Stdio.write_out("Practice range: ${calls.len()} calls from seed ${cfg.seed}\n\n${left("PLAYER", 38)}  HITS  ${std.text.join([right(d.name(), 9) for d in DRILLS], "")}   AIM ONLY   OFF BY   ANSWER MS\n")?
     let rows: Vec<str> = []
-    let robots: Vec<(str, f64, bool)> = [("perfect aim, no delay", 0.0, true), ("250 ms, aims ahead", 250.0, true), ("250 ms, aims at where it was", 250.0, false)]
-    for (name, ms, leads) in robots {
+    for (name, ms, leads) in ROBOTS {
         let clicks: Vec<Click> = [robot(c, ms, leads) for c in calls]
         let replay = range_replay(name, cfg.seed)
         let (shots, _) = play_calls(calls, clicks, mut replay)
@@ -374,13 +406,13 @@ pub fn run_range(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         let order: Vec<u64> = [i for i in 0..calls.len() if old[i].is_none()]
         if !order.is_empty() {
             // The first answer wakes the model up, and the second one shows how long it takes.
-            let warm = range_asks(cfg, [calls[0].clone()], 0.3)
-            let _ = ask_click(warm[0])
-            let delay = (ask_click(warm[0]).ms / 1000.0).to_f32()
+            let warm = range_asks(cfg, [calls[0].clone()], 0.3)?
+            let _ = ask_click(warm[0], cfg.pause_ms)
+            let delay = (ask_click(warm[0], cfg.pause_ms).ms / 1000.0).to_f32()
             let rng = Rng.new(cfg.seed)
             for i in 1..order.len() { order.swap(i, rng.below(i + 1)) }
-            let asks = range_asks(cfg, calls, delay)
-            let fresh = std.tasks.for_n_bounded(order.len(), cfg.parallel) { i => ask_click(asks[order[i]]) }
+            let asks = range_asks(cfg, calls, delay)?
+            let fresh = std.tasks.for_n_bounded(order.len(), cfg.parallel) { i => ask_click(asks[order[i]], cfg.pause_ms) }
             for i in 0..order.len() { old[order[i]] = .Some(fresh[i].clone()) }
         }
         let clicks: Vec<Click> = [c.clone() ?? Click {} for c in old]
@@ -392,8 +424,9 @@ pub fn run_range(cfg: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         save(std.path.join(cfg.out_dir, "clicks.jsonl"), "${std.text.join(log, "\n")}\n")?
         let replay = range_replay(cfg.model, cfg.seed)
         let (shots, end) = play_calls(calls, clicks, mut replay)
-        replay.write(end, std.path.join(cfg.out_dir, "replay.json"))?
-        rows.push(report_range(cfg.model, cfg.input, calls, clicks, shots)?)
+        // The site plays the clicks again when somebody watches, so the big file is only for `film`.
+        if cfg.replay { replay.write(end, std.path.join(cfg.out_dir, "replay.json"))? }
+        rows.push(report_range(cfg.model, if cfg.plain { "${cfg.input}, plain" } else { cfg.input.clone() }, calls, clicks, shots)?)
         for c in clicks {
             if !c.error.is_empty() {
                 std.sys.Stdio.write_out("First failure: ${c.error}\n")?
