@@ -83,8 +83,9 @@ export default function Method(props) {
             <dt>Correction</dt>
             <dd>Up to 35 degrees left or right, and 12 up or down. The steps are 0.2 degrees near the crosshair, then 0.5, then 1.</dd>
             <dt>Column and row</dt>
-            <dd>Another way to answer in the still test with pictures. The picture has a grid of 96 columns and 54 rows, with the numbers along its edges. The model names the column and the row of the target, and the crosshair turns to the middle of that cell. No angles are needed.</dd>
+            <dd>A separate test with its own scores, for still targets and pictures. The picture has a grid of 96 columns and 54 rows, with the numbers along its edges. The model names the column and the row of the target, and the crosshair turns to the middle of that cell. No angles are needed.</dd>
           </dl>
+          <p>Angles and coordinates test different things. Angles ask if the model understands the space around it: how far do I have to turn? Coordinates ask if it can point at what it sees. So they have separate scores.</p>
           <Ways />
         </section>
 
