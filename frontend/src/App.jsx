@@ -93,13 +93,16 @@ function rangeModels(rows, api) {
   return list.sort((a, b) => b.runs[0].scored - a.runs[0].scored || b.runs[0].hits - a.runs[0].hits || b.runs[0].aim_only - a.runs[0].aim_only);
 }
 
+/** Still targets come first, for everybody who comes without a special address. */
+const tabOf = (query) => (['aim', 'range', 'matches'].includes(query.get('tab')) ? query.get('tab') : 'still');
+
 export default function App() {
   let canvasRef, stageRef, engine, lastTime = -1, asked = 0;
   const tags = [];
   const query = new URLSearchParams(location.search);
 
   const [board, setBoard] = createSignal(null);
-  const [tab, setTab] = createSignal(['matches', 'range', 'still'].includes(query.get('tab')) ? query.get('tab') : 'aim');
+  const [tab, setTab] = createSignal(tabOf(query));
   const [reading, setReading] = createSignal(query.get('tab') === 'method'); // The page "How it works"
   const [wish, setWish] = createSignal(wishOf(query)); // The settings asked for. They stay when the tab changes.
   const [pick, setPick] = createSignal(null); // { name, url }
@@ -187,7 +190,7 @@ export default function App() {
       return;
     }
     if (reading()) read(false);
-    const which = ['matches', 'range', 'still'].includes(query.get('tab')) ? query.get('tab') : 'aim';
+    const which = tabOf(query);
     const url = query.get('watch');
     if (url && url === pick()?.url && which === tab()) return;
     setTab(which);
@@ -356,8 +359,8 @@ export default function App() {
             <a href="?tab=method" aria-current={reading() ? 'page' : undefined} onClick={openMethod}>How it works</a>
           </div>
           <div class="tabs" role="group" aria-label="Test">
-            <button aria-pressed={!reading() && tab() === 'aim'} onClick={() => open('aim')}>Moving</button>
             <button aria-pressed={!reading() && tab() === 'still'} onClick={() => open('still')}>Still</button>
+            <button aria-pressed={!reading() && tab() === 'aim'} onClick={() => open('aim')}>Moving</button>
             <button aria-pressed={!reading() && tab() === 'range'} onClick={() => open('range')}>Easy</button>
             <button aria-pressed={!reading() && tab() === 'matches'} onClick={() => open('matches')}>Matches</button>
           </div>
