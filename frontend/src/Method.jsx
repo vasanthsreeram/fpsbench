@@ -64,7 +64,7 @@ export default function Method(props) {
           <Ahead />
 
           <h4>The still test</h4>
-          <p>The two looks and the two turns are the same, but nothing moves. There is no need to aim ahead, and no answer is too late. This shows how well a model aims when time does not matter.</p>
+          <p>The two looks and the two turns are the same, but nothing moves. So there is no delay: every answer counts as soon as it is ready, and none is too late. This shows how well a model aims when time does not matter.</p>
         </section>
 
         <section id="input">
@@ -83,7 +83,7 @@ export default function Method(props) {
             <dt>Correction</dt>
             <dd>Up to 35 degrees left or right, and 12 up or down. The steps are 0.2 degrees near the crosshair, then 0.5, then 1.</dd>
             <dt>Column and row</dt>
-            <dd>A new variant of the still test with pictures. The picture has a grid of 96 columns and 54 rows, with the numbers along its edges. The model names the column and the row of the target, and the crosshair turns to the middle of that cell. No angles are needed.</dd>
+            <dd>Another way to answer in the still test with pictures. The picture has a grid of 96 columns and 54 rows, with the numbers along its edges. The model names the column and the row of the target, and the crosshair turns to the middle of that cell. No angles are needed.</dd>
           </dl>
           <Ways />
         </section>

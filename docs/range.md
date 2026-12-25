@@ -40,6 +40,28 @@ What the answers show:
   "1.00 second". In version 2 it got the heights right.
 - One second is long: targets move about 10 degrees in it. So these scores can't be compared with version 2.
 
+## Still targets
+
+`fpsbench aim --still`: the same two looks and two turns, but nothing moves, so there is no delay and no answer is too
+late. 25 shots at 10 to 20 m (near) and 25 at 34 to 58 m through the scope (far). With pictures the model gets one picture
+for each look. `--coords` puts a grid of 96 columns and 54 rows on it, and the model names a column and a row in place of angles.
+The game then turns the crosshair to the middle of that cell.
+
+26 December 2026, seed 1, 50 shots, hits (near / far):
+
+| Model | Numbers, angles | Pictures, angles | Pictures, coordinates |
+|---|---|---|---|
+| Jev 1.16 | 100% (100 / 100) | 38% (60 / 16) | 90% (100 / 80) |
+| Gemini Decision 2 | 96% (100 / 92) | 82% (96 / 68) | 88% (88 / 88) |
+| D1.3 | 52% (52 / 52) | 32% (48 / 16) | 94% (96 / 92) |
+| Guardian 1 | 46% (56 / 36) | 28% (56 / 0) | 52% (64 / 40) |
+
+- **Coordinates are far easier than angles from a picture for D1.3 and Jev:** they hit every shot that they hit with angles, and
+  31 and 26 more. Guardian gained 18 and lost 6. For Gemini (7 gained, 4 lost) the gap may be luck.
+- No picture round hit a wrong target. The models find the target, but most can't turn its place into an angle.
+- With numbers, D1.3 and Guardian are close after the first turn (0.5 and 0.7 degrees off), and the correction makes it worse
+  (0.8 and 2.5).
+
 # Version 2: after the model's own answer time
 
 ## One shot, two moves
