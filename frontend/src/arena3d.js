@@ -101,7 +101,8 @@ export function createArenaEngine(canvas, container, callbacks) {
     look: new THREE.Vector3(),
     snap: true,
     raf: 0,
-    frozen: null
+    frozen: null,
+    aside: false // Drawing a picture on the side, that is not the game
   };
   const info = { dead: [], reload: [], shots: [] };
 
@@ -370,6 +371,81 @@ export function createArenaEngine(canvas, container, callbacks) {
     }
   }
 
+  /* ---------- a picture on the side ---------- */
+
+  let studio = null;
+  /** Draws what a model saw at a look, as frontend/scripts/view_server.mjs did, and leaves the game as it was. The spots
+   *  are places in the game: x, y, z, the way a target faces, and x, y, z a second later. Gives a new canvas. */
+  function picture({ yaw, pitch, zoom, spots, time }) {
+    const [w, h] = [768, 432];
+    if (!studio || studio.quality !== quality) {
+      studio?.free();
+      const small = new EffectComposer(renderer, new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: [0, 2, 4][quality] }));
+      small.renderToScreen = false;
+      small.addPass(new RenderPass(scene, camera));
+      if (quality) {
+        const bloom = new UnrealBloomPass(new THREE.Vector2(w / 2, h / 2), 0.42, 0.55, 1.25);
+        small.addPass(bloom);
+        bloom.setSize(w / 2, h / 2);
+      }
+      const last = new OutputPass();
+      last.renderToScreen = false;
+      const flat = new THREE.WebGLRenderTarget(w, h);
+      studio = { quality, small, last, flat, free() { small.passes.forEach((p) => p.dispose()); small.dispose(); last.dispose(); flat.dispose(); } };
+    }
+    const real = st.replay;
+    const W = real.map.width;
+    const model = real.frames[Math.min(real.frames.length - 1, Math.max(0, Math.ceil(time * real.tick_rate)))];
+    // The view swaps left and right, so everything goes in mirrored.
+    const frames = [0, 1].map((k) => {
+      const f = structuredClone(model);
+      Object.assign(f.agents[0], { yaw: (-yaw * Math.PI) / 180, pitch: (pitch * Math.PI) / 180, reloading: false, alive: true });
+      spots.forEach((s, i) => Object.assign(f.agents[i + 1], { alive: true, yaw: -s[3], pos: k ? [W - s[4], s[5], s[6]] : [W - s[0], s[1], s[2]] }));
+      return f;
+    });
+    const before = { ...st };
+    const { shots } = info;
+    const shown = effects.group.children.filter((o) => o !== effects.light && o.visible);
+    const light = effects.light.intensity;
+    const looked = { position: camera.position.clone(), quaternion: camera.quaternion.clone(), fov: camera.fov, near: camera.near, aspect: camera.aspect };
+    const kicks = operators.map((o) => o.kick);
+    const sway = views[0]?.kick;
+    const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    try {
+      Object.assign(st, { replay: { ...real, frames, shots: [], kills: [] }, time: 0, zoom, camMode: 'pov', selected: 0, frozen: null, playing: false, aside: true, shotAt: 0, killAt: 0 });
+      info.shots = operators.map(() => []);
+      for (const o of shown) o.visible = false;
+      effects.light.intensity = 0;
+      for (const o of operators) { o.fresh = true; o.kick = 0; }
+      if (views[0]) views[0].kick = 0;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      step(0);
+      step(0);
+      studio.small.render(0);
+      studio.last.render(renderer, studio.flat, studio.small.readBuffer);
+      const upside = new Uint8Array(w * h * 4);
+      renderer.readRenderTargetPixels(studio.flat, 0, 0, w, h, upside);
+      const pixels = new ImageData(w, h);
+      for (let y = 0; y < h; y++) pixels.data.set(upside.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+      for (let i = 3; i < pixels.data.length; i += 4) pixels.data[i] = 255;
+      canvas.getContext('2d').putImageData(pixels, 0, 0);
+    } finally {
+      renderer.setRenderTarget(null);
+      Object.assign(st, before);
+      info.shots = shots;
+      for (const o of shown) o.visible = true;
+      effects.light.intensity = light;
+      operators.forEach((o, i) => { o.fresh = true; o.kick = kicks[i]; o.shotI = 0; });
+      if (views[0]) views[0].kick = sway ?? 0;
+      camera.position.copy(looked.position);
+      camera.quaternion.copy(looked.quaternion);
+      Object.assign(camera, { fov: looked.fov, near: looked.near, aspect: looked.aspect });
+      camera.updateProjectionMatrix();
+    }
+    return canvas;
+  }
+
   /* ---------- playing ---------- */
 
   const tip = new THREE.Vector3();
@@ -500,7 +576,7 @@ export function createArenaEngine(canvas, container, callbacks) {
       l.y = (0.5 - label.y * 0.5) * h - (st.camMode === 'topdown' ? 16 : 0);
       l.hp = a.hp;
     });
-    callbacks.onFrame?.({ time: t, duration: r.duration, slowMo: slow, focusId: focus, frame: f0, labels });
+    if (!st.aside) callbacks.onFrame?.({ time: t, duration: r.duration, slowMo: slow, focusId: focus, frame: f0, labels });
   }
 
   function draw() {
@@ -554,7 +630,9 @@ export function createArenaEngine(canvas, container, callbacks) {
       if (st.replay) rewind();
     },
     resize,
+    picture,
     dispose() {
+      studio?.free();
       cancelAnimationFrame(st.raf);
       watcher.disconnect();
       composer?.dispose();

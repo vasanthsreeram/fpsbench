@@ -293,5 +293,8 @@ priv fn aim_bytes(dir: str, run: str) -> Option<std.bytes.Bytes> needs { std.sys
     let .Some(all) = v.get_view("players") else { return .None }
     if all.len() == 0 { return .None }
     let .Some(p) = all.at_view(all.len() - 1) else { return .None }
-    .Some(aim_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 50, dir == "still", load_lines("runs/$dir/$run/clicks.jsonl")))
+    let input = text_at(p, "input") ?? "text"
+    // Only the first wording of version 3 was saved without the field `still` (see docs/range.md and `Round`).
+    let round = Round { still: dir == "still", react_ms: whole_at(v, "react_ms") ?? 1000, input: input.split(",")[0].clone(), coords: input.contains("coordinates"), old: v.get_view("still").is_none() }
+    .Some(aim_again(text_at(p, "name") ?? run, whole_at(v, "seed") ?? 1, whole_at(v, "calls") ?? 50, round, load_lines("runs/$dir/$run/clicks.jsonl")))
 }
